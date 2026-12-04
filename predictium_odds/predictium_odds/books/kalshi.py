@@ -162,6 +162,24 @@ def _paged(path: str, key: str, **params) -> list[dict]:
     return out
 
 
+def fetch_series_markets(series_ticker: str, *, status: str = "open",
+                         limit: int = 1000) -> list[dict]:
+    """All markets for one Kalshi series through the shared paginator.
+
+    This is the public raw-series reader for consumers that need contract
+    metadata not represented by a sport-specific adapter. Pagination stays
+    here; callers must not import or reproduce ``_paged``.
+    """
+    if not isinstance(series_ticker, str) or not series_ticker.startswith("KX"):
+        raise ValueError("series_ticker must be a Kalshi KX series")
+    if status not in {"open", "closed", "settled"}:
+        raise ValueError(f"unsupported Kalshi market status: {status}")
+    if not isinstance(limit, int) or not 1 <= limit <= 1000:
+        raise ValueError("limit must be an integer from 1 through 1000")
+    return _paged("markets", "markets", series_ticker=series_ticker,
+                  status=status, limit=limit)
+
+
 def _dollars(market: dict, field: str) -> float | None:
     try:
         v = float(market.get(f"{field}_dollars"))
