@@ -5,6 +5,7 @@ All date bucketing uses US Eastern time (site audience is US sports),
 computed in SQL via `ts AT TIME ZONE :tz`.
 """
 import asyncio
+import html
 import logging
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
@@ -991,8 +992,30 @@ def _render_slack_follower_chart(series: list[dict[str, Any]]) -> str:
     return "\n".join(rows)
 
 
+def _escape_strings(value: Any, escape: Any) -> Any:
+    """Copy of a report with every string escaped.
+
+    Paths, referrers and other report values come from page-view rows that any
+    visitor can write through the public tracking beacon, so they are escaped
+    before they reach the HTML email or the Slack text.
+    """
+    if isinstance(value, str):
+        return escape(value)
+    if isinstance(value, dict):
+        return {k: _escape_strings(v, escape) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_escape_strings(v, escape) for v in value]
+    return value
+
+
+def _slack_escape(text: str) -> str:
+    """Slack mrkdwn control characters (&, <, >), per Slack's formatting docs."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def render_report_html(report: dict[str, Any]) -> str:
     """Simple, email-client-safe HTML for the daily report."""
+    report = _escape_strings(report, lambda t: html.escape(t, quote=True))
     day, prev = report["day"], report["previous_day"]
     last7, prev7 = report["last_7d"], report["prev_7d"]
     mtd, ytd = report["mtd"], report["ytd"]
@@ -1126,6 +1149,7 @@ def send_report_email(report: dict[str, Any]) -> bool:
 
 def render_report_slack(report: dict[str, Any]) -> dict[str, Any]:
     """Slack incoming-webhook payload (mrkdwn) for the daily report."""
+    report = _escape_strings(report, _slack_escape)
     day, prev = report["day"], report["previous_day"]
     last7, prev7 = report["last_7d"], report["prev_7d"]
     mtd, ytd = report["mtd"], report["ytd"]
