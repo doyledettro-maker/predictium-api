@@ -14,6 +14,34 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/webhooks", tags=["Webhooks"])
 
+# Stripe event payloads are a few KB; 256 KiB is far above any real one.
+MAX_WEBHOOK_BODY_BYTES = 256 * 1024
+
+
+async def read_capped_body(request: Request, limit: int) -> bytes:
+    """Read the request body, answering 413 once it passes `limit` bytes.
+
+    Checks Content-Length first, then counts while streaming, so a chunked
+    body with no length header is stopped at the cap too.
+    """
+    too_large = HTTPException(
+        status_code=413,  # Content Too Large
+        detail="Request body too large",
+    )
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > limit:
+                raise too_large
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid Content-Length")
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > limit:
+            raise too_large
+    return bytes(body)
+
 
 @router.post("/stripe")
 async def handle_stripe_webhook(
@@ -41,8 +69,9 @@ async def handle_stripe_webhook(
     Raises:
         HTTPException(400): If signature verification fails.
     """
-    # Get raw payload
-    payload = await request.body()
+    # Get raw payload, refusing anything past the cap before it is all read:
+    # this route is open to anyone until the signature check below.
+    payload = await read_capped_body(request, MAX_WEBHOOK_BODY_BYTES)
     
     # Verify signature and construct event
     try:

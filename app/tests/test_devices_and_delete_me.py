@@ -960,3 +960,172 @@ def test_first_login_writes_the_beta_default_plan(env):
         user = (await db.execute(select(User).where(User.cognito_id == "sub-new"))).scalar_one()
         return (await db.execute(select(Subscription).where(Subscription.user_id == user.id))).scalar_one().plan
     assert env.run(plan) == "premium"
+
+
+# --- security audit fixes (2026-12-06) -------------------------------------
+# Each test reproduces one finding from the predictium-api security audit and
+# checks the fix. Nothing here reaches Stripe: every call is a mock.
+
+
+def test_checkout_ignores_client_trial_days(env, monkeypatch):
+    from app.routers import billing
+
+    _website_user(env)
+    sent = {}
+
+    def _create(**kw):
+        sent.update(kw)
+        return type("S", (), {"id": "cs_t", "url": "https://checkout.example/cs_t"})()
+
+    monkeypatch.setattr(stripe.checkout.Session, "create", _create)
+    monkeypatch.setitem(billing.PLAN_PRICE_MAP, "pro_monthly", "price_m")
+    body = {"plan": "pro_monthly", "success_url": "https://x/ok", "cancel_url": "https://x/c", "trial_days": 730}
+    r = env.client.post("/billing/create-checkout-session", json=body, headers=auth("sub-w"))
+    assert r.status_code == 200
+    assert "subscription_data" not in sent  # no trial, whatever the client asked for
+
+
+def _coupon(env, code="LIMITED", max_uses=1):
+    async def seed(db):
+        db.add(Coupon(code=code, plan="premium", trial_days=7, max_uses=max_uses, current_uses=0))
+        await db.commit()
+    env.run(seed)
+
+
+def _sqlite_path(env):
+    url = str(env.engine.url)
+    if not url.startswith("sqlite"):
+        pytest.skip("simulates the race with a second sqlite3 connection")
+    return url.split("///", 1)[1]
+
+
+def test_coupon_cap_holds_when_another_redemption_lands_after_the_check(env, monkeypatch):
+    import sqlite3
+
+    from app.routers import billing
+
+    _coupon(env)
+    env.client.post("/devices", json=reg(TOKEN_A), headers=auth("sub-b"))
+    path = _sqlite_path(env)
+    real_select = billing.select
+
+    def racing_select(*args):
+        # The cap check has passed; another user's redemption commits now.
+        if args and args[0] is CouponRedemption:
+            with sqlite3.connect(path) as conn:
+                conn.execute("UPDATE coupons SET current_uses = 1 WHERE code = 'LIMITED'")
+        return real_select(*args)
+
+    monkeypatch.setattr(billing, "select", racing_select)
+    r = env.client.post("/billing/redeem-coupon", json={"code": "limited"}, headers=auth("sub-b"))
+    assert r.status_code == 400 and "maximum uses" in r.json()["detail"]
+
+    async def uses(db):
+        coupon = (await db.execute(select(Coupon).where(Coupon.code == "LIMITED"))).scalar_one()
+        n = (await db.execute(select(func.count()).select_from(CouponRedemption))).scalar_one()
+        return coupon.current_uses, n
+    assert env.run(uses) == (1, 0)
+
+
+def test_coupon_cap_still_allows_redemptions_under_the_cap(env):
+    _coupon(env, max_uses=2)
+    for sub in ("sub-b", "sub-c"):
+        env.client.post("/devices", json=reg(TOKEN_A), headers=auth(sub))
+        r = env.client.post("/billing/redeem-coupon", json={"code": "LIMITED"}, headers=auth(sub))
+        assert r.status_code == 200
+    env.client.post("/devices", json=reg(TOKEN_A), headers=auth("sub-d"))
+    r = env.client.post("/billing/redeem-coupon", json={"code": "LIMITED"}, headers=auth("sub-d"))
+    assert r.status_code == 400
+
+
+def test_same_user_concurrent_coupon_redemption_is_400_not_500(env, monkeypatch):
+    import sqlite3
+
+    from app.routers import billing
+
+    _coupon(env, max_uses=None)
+    env.client.post("/devices", json=reg(TOKEN_A), headers=auth("sub-b"))
+    user = _user(env, "sub-b")
+    path = _sqlite_path(env)
+    real_select = billing.select
+    fired = []
+
+    def racing_select(*args):
+        # The duplicate check is about to run; the same user's other request
+        # writes its redemption first.
+        if args and args[0] is CouponRedemption and not fired:
+            fired.append(1)
+            with sqlite3.connect(path) as conn:
+                conn.execute(
+                    "INSERT INTO coupon_redemptions (id, user_id, coupon_code, redeemed_at) "
+                    "VALUES (?, ?, 'LIMITED', CURRENT_TIMESTAMP)",
+                    (uuid.uuid4().hex, user.id.hex),
+                )
+            return real_select(*args).where(CouponRedemption.coupon_code == "__none__")
+        return real_select(*args)
+
+    monkeypatch.setattr(billing, "select", racing_select)
+    r = env.client.post("/billing/redeem-coupon", json={"code": "LIMITED"}, headers=auth("sub-b"))
+    assert r.status_code == 400 and "already redeemed" in r.json()["detail"]
+
+
+def test_stale_update_after_cancellation_does_not_restore_premium(env, monkeypatch):
+    uid = _website_user(env)
+    monkeypatch.setattr(stripe_service, "_price_to_plan", lambda price: "pro_monthly")
+
+    async def link(db):
+        await db.execute(update(Subscription).where(Subscription.user_id == uid).values(
+            stripe_subscription_id="sub_w", plan="pro_monthly", status="active"))
+        await db.commit()
+    env.run(link)
+
+    def sub_obj(status):
+        return stripe.Subscription.construct_from({
+            "id": "sub_w", "customer": "cus_w", "status": status,
+            "items": {"object": "list", "data": [
+                {"id": "si_1", "price": {"id": "price_m"}, "current_period_end": 1800000000}]},
+        }, "sk_test_dummy")
+
+    env.run(lambda db: stripe_service.handle_subscription_deleted(
+        _event("customer.subscription.deleted", sub_obj("canceled")), db))
+    # An older "active" update delivered after the deletion.
+    env.run(lambda db: stripe_service.handle_subscription_updated(
+        _event("customer.subscription.updated", sub_obj("active")), db))
+    row = _sub_row(env, uid)
+    assert row.plan == "free" and row.status == "canceled" and not row.has_premium_access
+
+
+def test_oversized_webhook_body_is_refused_before_signature_check(env, monkeypatch):
+    called = []
+    monkeypatch.setattr(stripe_service, "verify_webhook_signature",
+                        lambda payload, signature: called.append(len(payload)))
+    big = b"x" * (256 * 1024 + 1)
+    r = env.client.post("/webhooks/stripe", content=big, headers={"Stripe-Signature": "t=1,v1=00"})
+    assert r.status_code == 413 and called == []
+
+    def chunks():
+        for _ in range(5):
+            yield b"y" * (64 * 1024)
+    r = env.client.post("/webhooks/stripe", content=chunks(), headers={"Stripe-Signature": "t=1,v1=00"})
+    assert r.status_code == 413 and called == []
+
+
+def test_traffic_report_escapes_visitor_supplied_paths_and_referrers():
+    from app.services import analytics_service as S
+
+    day = {"pageviews": 10, "visitors": 5, "signups": 0, "bot_hits": 0}
+    path = "/nfl<a href='https://attacker.invalid/login'>re-login</a>"
+    ref = "<!channel>attacker.invalid<img src=https:attacker.invalid>"
+    report = {
+        "date": "2026-11-02", "day": day, "previous_day": day, "last_7d": day,
+        "prev_7d": day, "mtd": day, "ytd": day, "countries": [], "bots": [],
+        "sport_countries_7d": [],
+        "top_pages": [{"path": path, "views": 50}],
+        "top_referrers": [{"referrer": ref, "views": 50}],
+    }
+    html_out = S.render_report_html(report)
+    assert "<a href='https://attacker" not in html_out and "<img src=https:attacker" not in html_out
+    assert "&lt;a href=" in html_out
+    slack = S.render_report_slack(report)["text"]
+    assert "<!channel>" not in slack and "&lt;!channel&gt;" in slack
+    assert "<https://www.predictium.ai/admin/traffic|Full dashboard" in slack  # our own link still works
