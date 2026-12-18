@@ -144,6 +144,11 @@ class CognitoService:
                     "verify_exp": True,
                     "require_exp": True,
                     "require_sub": True,
+                    # A Google-federated ID token carries `at_hash`, and the
+                    # site sends the ID token without its access token, so
+                    # python-jose cannot compare the two and refused every
+                    # Google sign-in. The signature already covers the claim.
+                    "verify_at_hash": False,
                 },
             )
 

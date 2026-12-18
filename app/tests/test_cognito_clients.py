@@ -111,3 +111,21 @@ def test_allowlist_parsing(service, monkeypatch):
     assert s.cognito_client_id_allowlist == frozenset({WEB})
     monkeypatch.setattr(s, "cognito_client_ids", f" {WEB} ,, {MOBILE} ")
     assert s.cognito_client_id_allowlist == frozenset({WEB, MOBILE})
+
+
+def test_google_id_token_with_at_hash_accepted(service):
+    # A Google-federated ID token from Cognito carries `at_hash`. The site sends
+    # the ID token alone, so there is no access token to compare it with; the
+    # signature already binds the claim. Every Google sign-in since Dec 11,
+    # 2026 got a 401 here ("No access_token provided to compare against
+    # at_hash claim").
+    claims = ok(service, token(token_use="id", aud=WEB, at_hash="abc123"))
+    assert claims["sub"] == "user-1"
+
+
+def test_at_hash_token_still_needs_a_good_signature(service):
+    tok = token(token_use="id", aud=WEB, at_hash="abc123")
+    head, body, sig = tok.split(".")
+    refused(service, f"{head}.{body}.{sig[:-4]}AAAA")
+    refused(service, token(token_use="id", aud="someone-else", at_hash="abc123"))
+    refused(service, token(token_use="id", aud=WEB, at_hash="abc123", exp=int(time.time()) - 60))
