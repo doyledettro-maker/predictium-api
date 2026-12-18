@@ -15,6 +15,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
+from app.services import cognito_accounts
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,47 @@ async def _signup_count(db: AsyncSession, start: date, end: date) -> int:
         """
     )
     return int((await db.execute(q, {"tz": TZ, "start": start, "end": end})).scalar() or 0)
+
+
+NEW_ACCOUNTS_TIMEOUT_S = 30
+
+
+async def _new_accounts_safe() -> list[date] | None:
+    """Each new confirmed Cognito account's Eastern day, or None when the
+    pool cannot be read in time. Never raises: the report goes out without it."""
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(cognito_accounts.load_new_account_days),
+            timeout=NEW_ACCOUNTS_TIMEOUT_S,
+        )
+    except (cognito_accounts.AccountsUnavailable, TimeoutError):
+        logger.warning("New account count unavailable; the report shows the old figure")
+        return None
+    except Exception as e:  # noqa: BLE001  the report must go out whatever the pool does
+        logger.warning("New account count unavailable (%s)", type(e).__name__)
+        return None
+
+
+def _new_accounts(days: list[date] | None, start: date, end: date) -> int | None:
+    if days is None:
+        return None
+    return cognito_accounts.count_in_range(days, start, end)
+
+
+def _signups_text(period: dict[str, Any]) -> str:
+    """The sign-up cell, e.g. 4 new accounts (0 first signed in).
+
+    `signups` (users rows, written on a first signed-in API call) stays as
+    it was; `new_accounts` is the confirmed Cognito count, None when the
+    pool could not be read. A report without the key reads as before."""
+    reached = period.get("signups", 0)
+    new = period.get("new_accounts")
+    if new is None:
+        if "new_accounts" in period:
+            return f"{reached} signups (new accounts unavailable)"
+        return f"{reached} signups"
+    noun = "account" if new == 1 else "accounts"
+    return f"{new} new {noun} ({reached} first signed in)"
 
 
 async def _top_list(
@@ -823,22 +865,28 @@ async def build_daily_report(db: AsyncSession, report_date: Optional[date] = Non
     month_start = date(report_date.year, report_date.month, 1)
     jan1 = date(report_date.year, 1, 1)
 
+    account_days = await _new_accounts_safe()
+
     day = await _count_range(db, report_date, report_date)
     day["bot_hits"] = sum(b["hits"] for b in await _bot_hits(db, report_date, report_date))
     day["signups"] = await _signup_count(db, report_date, report_date)
+    day["new_accounts"] = _new_accounts(account_days, report_date, report_date)
     day["direct_one_page"] = await _direct_one_page_visitors(db, report_date, report_date)
 
     prev = await _count_range(db, prev_day, prev_day)
 
     last7 = await _count_range(db, week_ago, report_date)
     last7["signups"] = await _signup_count(db, week_ago, report_date)
+    last7["new_accounts"] = _new_accounts(account_days, week_ago, report_date)
     prev7 = await _count_range(db, prev_week_start, prev_week_end)
 
     mtd = await _count_range(db, month_start, report_date)
     mtd["signups"] = await _signup_count(db, month_start, report_date)
+    mtd["new_accounts"] = _new_accounts(account_days, month_start, report_date)
 
     ytd = await _count_range(db, jan1, report_date)
     ytd["signups"] = await _signup_count(db, jan1, report_date)
+    ytd["new_accounts"] = _new_accounts(account_days, jan1, report_date)
 
     return {
         "date": report_date.isoformat(),
@@ -1051,10 +1099,10 @@ def render_report_html(report: dict[str, Any]) -> str:
       <th style="{th}">Period</th><th style="{thr}">Page views</th>
       <th style="{thr}">Visitors</th><th style="{thr}">Signups</th>
     </tr>
-    {row(f"{report['date']} (vs prev day {_pct_change(day['pageviews'], prev['pageviews'])})", day['pageviews'], day['visitors'], day['signups'])}
-    {row(f"Last 7 days (vs prior 7d {_pct_change(last7['pageviews'], prev7['pageviews'])})", last7['pageviews'], last7['visitors'], last7['signups'])}
-    {row("Month to date", mtd['pageviews'], mtd['visitors'], mtd['signups'])}
-    {row("Year to date", ytd['pageviews'], ytd['visitors'], ytd['signups'])}
+    {row(f"{report['date']} (vs prev day {_pct_change(day['pageviews'], prev['pageviews'])})", day['pageviews'], day['visitors'], _signups_text(day))}
+    {row(f"Last 7 days (vs prior 7d {_pct_change(last7['pageviews'], prev7['pageviews'])})", last7['pageviews'], last7['visitors'], _signups_text(last7))}
+    {row("Month to date", mtd['pageviews'], mtd['visitors'], _signups_text(mtd))}
+    {row("Year to date", ytd['pageviews'], ytd['visitors'], _signups_text(ytd))}
   </table>
 
   <p style="margin:16px 0 4px"><b>Views per day</b></p>
@@ -1110,7 +1158,7 @@ def send_report_email(report: dict[str, Any]) -> bool:
     day = report["day"]
     subject = (
         f"Predictium traffic {report['date']}: {day['pageviews']} views, "
-        f"{day['visitors']} visitors, {day.get('signups', 0)} signups"
+        f"{day['visitors']} visitors, {_signups_text(day)}"
     )
     ses.send_email(
         Source=settings.report_email_from,
@@ -1159,7 +1207,7 @@ def render_report_slack(report: dict[str, Any]) -> dict[str, Any]:
     text_lines = [
         f"*Predictium Traffic — {report['date']}* (US Eastern, bots excluded)",
         f"Yesterday: *{day['pageviews']:,}* views · {day['visitors']:,} visitors · "
-        f"{day.get('signups', 0)} signups ({_pct_change(day['pageviews'], prev['pageviews'])} vs prior day)",
+        f"{_signups_text(day)} ({_pct_change(day['pageviews'], prev['pageviews'])} vs prior day)",
         f"Last 7d: {last7['pageviews']:,} views ({_pct_change(last7['pageviews'], prev7['pageviews'])} vs prior 7d) · "
         f"MTD {mtd['pageviews']:,} · YTD {ytd['pageviews']:,}",
         f"*Views per day:*\n{views_chart}",

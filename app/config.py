@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     report_hour_utc: int = 11       # daily report send hour (11 UTC ≈ 6-7am US Eastern)
     ses_region: str = ""            # defaults to aws_region when empty
     slack_webhook_url: str = ""     # Slack incoming webhook; posts the daily report to a channel
+    # Accounts left out of the report's new-account count (comma-separated
+    # emails; an entry starting with "@" excludes a domain). Empty counts all.
+    signup_exclude_emails: str = ""
 
     # CORS
     allowed_origins: str = "http://localhost:3000"
