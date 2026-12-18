@@ -29,6 +29,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import boto3
+from botocore.config import Config
 
 from app.config import get_settings
 
@@ -106,7 +107,15 @@ def count_in_range(days: Iterable[date], start: date, end: date) -> int:
 
 
 def _default_client():
-    return boto3.client("cognito-idp", region_name=get_settings().cognito_region)
+    return boto3.client(
+        "cognito-idp",
+        region_name=get_settings().cognito_region,
+        config=Config(
+            connect_timeout=5,
+            read_timeout=10,
+            retries={"max_attempts": 3, "mode": "standard"},
+        ),
+    )
 
 
 def list_pool_users(client: Any, pool_id: str) -> list[dict[str, Any]]:

@@ -150,10 +150,10 @@ def _report(day_extra):
 
 def test_report_shows_both_figures():
     report = _report({"new_accounts": 4})
-    assert "4 new accounts (0 reached the app)" in S.render_report_slack(report)["text"]
-    assert "4 new accounts (0 reached the app)" in S.render_report_html(report)
+    assert "4 new accounts (0 first signed in)" in S.render_report_slack(report)["text"]
+    assert "4 new accounts (0 first signed in)" in S.render_report_html(report)
     one = _report({"new_accounts": 1, "signups": 1})
-    assert "1 new account (1 reached the app)" in S.render_report_html(one)
+    assert "1 new account (1 first signed in)" in S.render_report_html(one)
 
 
 def test_report_falls_back_when_cognito_unreadable():
@@ -203,3 +203,28 @@ def test_build_daily_report_fills_every_period(monkeypatch):
     report = asyncio.run(S.build_daily_report(None, date(2026, 12, 15)))
     assert report["day"]["new_accounts"] is None
     assert report["day"]["signups"] == 0
+
+
+def test_slow_loader_times_out_and_report_falls_back(monkeypatch):
+    import asyncio
+    import time
+
+    def slow():
+        time.sleep(0.5)
+        return [date(2026, 12, 15)]
+
+    monkeypatch.setattr(C, "load_new_account_days", slow)
+    monkeypatch.setattr(S, "NEW_ACCOUNTS_TIMEOUT_S", 0.05)
+    days = asyncio.run(S._new_accounts_safe())
+    assert days is None
+    report = _report({"new_accounts": S._new_accounts(days, date(2026, 12, 15), date(2026, 12, 15))})
+    assert "0 signups (new accounts unavailable)" in S.render_report_slack(report)["text"]
+    assert "0 signups (new accounts unavailable)" in S.render_report_html(report)
+
+
+def test_default_client_sets_timeouts():
+    cfg = C._default_client().meta.config
+    assert cfg.connect_timeout == 5 and cfg.read_timeout == 10
+    # botocore stores max_attempts=3 (retries) as total_max_attempts=4.
+    assert cfg.retries["mode"] == "standard"
+    assert cfg.retries.get("total_max_attempts", cfg.retries.get("max_attempts")) in (3, 4)

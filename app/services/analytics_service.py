@@ -55,12 +55,22 @@ async def _signup_count(db: AsyncSession, start: date, end: date) -> int:
     return int((await db.execute(q, {"tz": TZ, "start": start, "end": end})).scalar() or 0)
 
 
+NEW_ACCOUNTS_TIMEOUT_S = 30
+
+
 async def _new_accounts_safe() -> list[date] | None:
     """Each new confirmed Cognito account's Eastern day, or None when the
-    pool cannot be read. Never raises: the report goes out without it."""
+    pool cannot be read in time. Never raises: the report goes out without it."""
     try:
-        return await asyncio.to_thread(cognito_accounts.load_new_account_days)
-    except Exception:
+        return await asyncio.wait_for(
+            asyncio.to_thread(cognito_accounts.load_new_account_days),
+            timeout=NEW_ACCOUNTS_TIMEOUT_S,
+        )
+    except (cognito_accounts.AccountsUnavailable, TimeoutError):
+        logger.warning("New account count unavailable; the report shows the old figure")
+        return None
+    except Exception as e:  # noqa: BLE001  the report must go out whatever the pool does
+        logger.warning("New account count unavailable (%s)", type(e).__name__)
         return None
 
 
@@ -71,7 +81,7 @@ def _new_accounts(days: list[date] | None, start: date, end: date) -> int | None
 
 
 def _signups_text(period: dict[str, Any]) -> str:
-    """The sign-up cell, e.g. 4 new accounts (0 reached the app).
+    """The sign-up cell, e.g. 4 new accounts (0 first signed in).
 
     `signups` (users rows, written on a first signed-in API call) stays as
     it was; `new_accounts` is the confirmed Cognito count, None when the
@@ -83,7 +93,7 @@ def _signups_text(period: dict[str, Any]) -> str:
             return f"{reached} signups (new accounts unavailable)"
         return f"{reached} signups"
     noun = "account" if new == 1 else "accounts"
-    return f"{new} new {noun} ({reached} reached the app)"
+    return f"{new} new {noun} ({reached} first signed in)"
 
 
 async def _top_list(
