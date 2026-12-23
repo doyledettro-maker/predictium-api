@@ -3,7 +3,7 @@
 python-jose is unmaintained and has an open HS256-forgery CVE with no fix
 (CVE-2026-85394). These tests pin the behaviour the API relies on: RS256 only,
 issuer and expiry enforced, and the app client checked for both ID tokens
-(`aud`) and access tokens (`client_id`, which python-jose never checked).
+(`aud`) and access tokens (`client_id`), against the allowlist.
 """
 import asyncio
 import base64
@@ -25,6 +25,7 @@ CLIENT = "test-client"
 
 class Settings:
     cognito_client_id = CLIENT
+    cognito_client_id_allowlist = frozenset({CLIENT, "second-client"})
     cognito_issuer = ISSUER
     cognito_jwks_url = ISSUER + "/.well-known/jwks.json"
 
@@ -62,6 +63,17 @@ def test_valid_id_token(service, keypair):
     assert validate(service, token(keypair[0]))["sub"] == "user-1"
 
 
+def test_every_listed_client_is_accepted(service, keypair):
+    assert validate(service, token(keypair[0], aud="second-client"))["aud"] == "second-client"
+    access = token(keypair[0], token_use="access", aud=None, client_id="second-client")
+    assert validate(service, access)["client_id"] == "second-client"
+
+
+def test_a_token_issued_a_moment_ahead_of_our_clock_is_accepted(service, keypair):
+    # PyJWT refuses a future `iat` by default; python-jose never did.
+    assert validate(service, token(keypair[0], iat=int(time.time()) + 5))["sub"] == "user-1"
+
+
 def test_valid_access_token_checks_client_id(service, keypair):
     tok = token(keypair[0], token_use="access", aud=None, client_id=CLIENT)
     assert validate(service, tok)["sub"] == "user-1"
@@ -75,6 +87,9 @@ def test_valid_access_token_checks_client_id(service, keypair):
     {"iss": "https://evil.example.com"},
     {"exp": int(time.time()) - 60},
     {"sub": None},
+    {"exp": None},
+    {"iss": None},
+    {"token_use": None},
 ])
 def test_rejected_claims(service, keypair, overrides):
     with pytest.raises(ValueError):

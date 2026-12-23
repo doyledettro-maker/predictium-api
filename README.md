@@ -26,7 +26,7 @@ predictium-api/
 │   │   ├── billing.py       # GET/POST /billing/* endpoints
 │   │   └── webhooks.py      # POST /webhooks/stripe
 │   ├── services/
-│   │   ├── cognito.py       # JWT validation with python-jose
+│   │   ├── cognito.py       # JWT validation with PyJWT
 │   │   ├── stripe_service.py# Stripe customer/subscription management
 │   │   └── prediction_service.py # Read predictions from S3
 │   ├── models/
@@ -106,6 +106,12 @@ psql -h localhost -U postgres -d predictium -f ../Predictium_Front_End/database/
 | GET | `/auth/me` | Current user info + subscription |
 | GET | `/predictions/latest` | Today/tomorrow predictions |
 | GET | `/predictions/games/{id}` | Game detail (plan-gated) |
+
+Prediction responses are built for display, not as a data feed. They never
+carry book-attributed prices or book names: book fields are removed, and any
+string field that would name a book is returned as `null`. Treat every string
+field as nullable. `/predictions/games/{id}` answers only the published id
+shape `AWY@HOM_YYYY-MM-DD`; anything else is a 404.
 | GET | `/billing/subscription` | Subscription status |
 | POST | `/billing/redeem-coupon` | Apply coupon code |
 | POST | `/billing/create-checkout-session` | Start Stripe checkout |
@@ -133,7 +139,7 @@ psql -h localhost -U postgres -d predictium -f ../Predictium_Front_End/database/
 | `AWS_ACCESS_KEY_ID` | AWS access key | No* |
 | `AWS_SECRET_ACCESS_KEY` | AWS secret key | No* |
 | `AWS_REGION` | AWS region for S3 | Yes |
-| `ALLOWED_ORIGINS` | CORS origins (comma-separated) | Yes |
+| `ALLOWED_ORIGINS` | CORS origins (comma-separated). Production: `https://www.predictium.ai,https://predictium.ai`. Unset, it defaults to `http://localhost:3000` and the site's browser calls fail; the API logs a warning at startup when `APP_ENV` is not `development` | Yes |
 | `APP_ENV` | Environment (development/production) | No |
 | `LOG_LEVEL` | Logging level | No |
 

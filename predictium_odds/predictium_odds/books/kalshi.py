@@ -3,9 +3,10 @@ we never do). CFTC-regulated exchange: prices are two-sided probabilities
 with no bookmaker vig. NEVER de-vig a Kalshi quote.
 
 Series naming is uniform: KX{SPORT}{GAME|SPREAD|TOTAL|WINS|MATCH|SERIES}
-(verified live: NFL/NBA/WNBA/MLB/NCAAF + KXATPMATCH/KXWTAMATCH; plus
+(verified live: NFL/NBA/WNBA/MLB/NCAAF/NHL + KXATPMATCH/KXWTAMATCH; plus
 championship/outright series like KXNBA, KXMLBWS). cfg.kalshi_prefix is the
-KX{SPORT} stem.
+KX{SPORT} stem. NHL (verified live 2026-11-17, NHL_SERIES below): the stem is
+KXNHL, with KXNHLGAME / KXNHLSPREAD (puck line) / KXNHLTOTAL / KXNHLTEAMTOTAL.
 
 API shape (2026-07): the legacy integer-cent fields (yes_bid, yes_ask,
 last_price, volume) return null — prices live in the "*_dollars" string
@@ -30,7 +31,8 @@ from __future__ import annotations
 import math
 import re
 import time
-from dataclasses import dataclass
+import urllib.parse
+from dataclasses import dataclass, replace
 
 from predictium_odds.books.base import SportConfig, get_json, utcnow_iso
 from predictium_odds.health import SourceReport
@@ -58,9 +60,17 @@ MAX_SPREAD = 0.10  # yes_ask - yes_bid above this = too thin to quote
 # into SourceReport(ok=False), which is what keeps a failed read
 # distinguishable from a genuinely empty market list — a 429 swallowed into
 # `[]` would publish as "this series has no markets", which is a different
-# and false claim. Any non-429 raises at once: a retry is for congestion,
-# not for a broken request.
+# and false claim. Any other error raises at once: a retry is for congestion
+# or a transient server fault, not for a broken request.
+#
+# 0.3.2 (2026-11-09, NBA props capture review): 500, 502, 503 and 504 are
+# retried exactly like 429, same backoff, same cap, same Retry-After rule. A
+# 5xx is the venue failing, not answering; an unclearable one still raises
+# and the caller still reports FAILED, never an empty result. Every other
+# 4xx (400, 401, 403, 404) still raises at once: fetch_market's 404 means
+# not found, and retrying it would only delay that answer.
 RETRY_BACKOFF = (2, 4, 8, 16)
+RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
 PAGE_PACING_SECONDS = 0.2
 MAX_PAGES = 50                # never loop forever on a bad cursor
 _sleep = time.sleep           # module-level so tests can stub the wait
@@ -80,6 +90,9 @@ def _failure_note(series: str, e: Exception) -> str:
     if code == 429:
         return (f"{series}: HTTP 429 rate limited, still refused after "
                 f"{len(RETRY_BACKOFF)} retries")
+    if code in RETRY_STATUS:
+        return (f"{series}: HTTP {code} server error, still failing after "
+                f"{len(RETRY_BACKOFF)} retries")
     detail = str(e) or type(e).__name__
     return f"{series}: HTTP {code} {detail}" if code else f"{series}: {detail}"
 
@@ -93,24 +106,40 @@ def _is_rate_limit(e: Exception) -> bool:
     return getattr(e, "code", None) == 429
 
 
+def _is_retryable(e: Exception) -> bool:
+    """429 (congestion) or a transient 5xx; nothing else is retried."""
+    return getattr(e, "code", None) in RETRY_STATUS
+
+
+MAX_RETRY_AFTER = 60.0         # seconds; a longer ask falls back to backoff
+
+
 def _retry_after(e: Exception) -> float | None:
-    """The venue's own requested wait, if it sent one, else None."""
+    """The venue's own requested wait, if it sent a usable one, else None.
+
+    Honoured only when 0 < value <= MAX_RETRY_AFTER. A negative value would
+    make time.sleep raise, and inf, nan or a huge value would stall the job,
+    so anything outside that range returns None and the caller falls back to
+    its own backoff (PR #19 review, 2026-11-09)."""
     try:
-        return float((getattr(e, "headers", None) or {}).get("Retry-After"))
+        v = float((getattr(e, "headers", None) or {}).get("Retry-After"))
     except (TypeError, ValueError):
         return None
+    return v if 0 < v <= MAX_RETRY_AFTER else None   # False for nan
 
 
 def _get_page(path: str, params: dict) -> dict:
-    """One page, retried on 429 only. Honours Retry-After over our backoff."""
+    """One page, retried on 429 and 500/502/503/504 (RETRY_STATUS). Honours
+    Retry-After over our backoff."""
     for attempt, wait in enumerate((*RETRY_BACKOFF, None)):
         try:
             return _get(path, **params)
-        except Exception as e:   # re-raised below unless it is a 429
-            if wait is None or not _is_rate_limit(e):
+        except Exception as e:   # re-raised below unless it is retryable
+            if wait is None or not _is_retryable(e):
                 raise
             wait = _retry_after(e) or wait
-            print(f"kalshi: 429 on {params.get('series_ticker', path)}"
+            print(f"kalshi: HTTP {getattr(e, 'code', '?')} on "
+                  f"{params.get('series_ticker', path)}"
                   f"{' (page cursor)' if params.get('cursor') else ''}, "
                   f"retry {attempt + 1}/{len(RETRY_BACKOFF)} in {wait:.0f}s")
             _sleep(wait)
@@ -131,6 +160,24 @@ def _paged(path: str, key: str, **params) -> list[dict]:
             break
         _sleep(PAGE_PACING_SECONDS)   # light pacing; we share the IP
     return out
+
+
+def fetch_series_markets(series_ticker: str, *, status: str = "open",
+                         limit: int = 1000) -> list[dict]:
+    """All markets for one Kalshi series through the shared paginator.
+
+    This is the public raw-series reader for consumers that need contract
+    metadata not represented by a sport-specific adapter. Pagination stays
+    here; callers must not import or reproduce ``_paged``.
+    """
+    if not isinstance(series_ticker, str) or not series_ticker.startswith("KX"):
+        raise ValueError("series_ticker must be a Kalshi KX series")
+    if status not in {"open", "closed", "settled"}:
+        raise ValueError(f"unsupported Kalshi market status: {status}")
+    if not isinstance(limit, int) or not 1 <= limit <= 1000:
+        raise ValueError("limit must be an integer from 1 through 1000")
+    return _paged("markets", "markets", series_ticker=series_ticker,
+                  status=status, limit=limit)
 
 
 def _dollars(market: dict, field: str) -> float | None:
@@ -301,6 +348,33 @@ _KPLUS_RE = re.compile(r"(?<![\d.])(\d+)\+")
 _OVER_RE = re.compile(r"\b(?:over|more than)\s+(-?\d+(?:\.\d+)?)", re.IGNORECASE)
 _SPREAD_TEXT_RE = re.compile(r"\bwins by (?:over|more than)\b", re.IGNORECASE)
 _TEAM_SUFFIX_RE = re.compile(r"-(?P<code>[A-Z]+?)(?P<rung>\d+)$")
+# Team totals (team_total=True only): "Utah over 5.5" on ticker "...-UTA6",
+# event "KXNHLTEAMTOTAL-26NOV18COLUTA" (live 2026-11-17).
+_TEAM_OVER_RE = re.compile(r"^(?P<who>[^:]+?)\s+(?:over|more than)\s+\d",
+                           re.IGNORECASE)
+# The event ticker's last segment: a YYMMMDD date, then the matchup codes
+# run together ("26NOV18COLUTA" -> "COLUTA").
+_MATCHUP_RE = re.compile(r"-\d{2}[A-Z]{3}\d{2}(?P<matchup>[A-Z]+)$")
+
+# The NHL series, by what they settle on (verified live 2026-11-17 against
+# GET /series and /markets: tickers, strike types, rules text, fee terms).
+# Reference only: pass these to fetch_game_quotes / fetch_ladder.
+#   KXNHLGAME      structured, "If San Jose wins the ... NHL game": the full
+#                  game, overtime and shootout included, like a book moneyline.
+#                  fee_type quadratic_with_maker_fees, multiplier 1.
+#   KXNHLSPREAD    greater, half-point, "Vegas wins by over 2.5 goals": the
+#                  puck line, team-oriented (VGK -2.5).
+#   KXNHLTOTAL     greater, half-point, "Over 8.5 goals scored".
+#   KXNHLTEAMTOTAL greater, half-point, "Utah over 5.5": one team's goals.
+#                  Parse it with team_total=True (see parse_contract).
+# Listed but with nothing open on 2026-11-17, so not verified: KXNHLWINS and
+# the player props KXNHLGOAL, KXNHLPTS, KXNHLAST, KXNHLSAVES, KXNHLFIRSTGOAL.
+NHL_SERIES = {
+    "game": "KXNHLGAME",
+    "spread": "KXNHLSPREAD",
+    "total": "KXNHLTOTAL",
+    "team_total": "KXNHLTEAMTOTAL",
+}
 
 
 @dataclass(frozen=True)
@@ -312,7 +386,7 @@ class LadderContract:
     event_ticker: str
     kind: str                       # "over" | "spread" | "outcome"
     over_line: float | None         # YES = outcome > over_line (half-point)
-    team_code: str | None           # spread only: Kalshi's code, unmapped
+    team_code: str | None           # spread, and team total (team_total=True): Kalshi's code
     spread_line: float | None       # spread only: -over_line, for team_code
     outcome: str | None             # "outcome" only: yes_sub_title
     subject: str | None             # player / team text from the subtitle
@@ -337,6 +411,21 @@ class LadderContract:
     # oddsmath.kalshi_ev_at_ask returns None: no fee, no EV claim.
     fee_type: str | None = None
     fee_multiplier: float | None = None
+    # 0.3.1 (NBA props capture brief, 2026-11-09). All optional, all None
+    # when the venue omits them: never inferred, never zero-filled.
+    # yes_bid_size / yes_ask_size: the market object's *_size_fp, verbatim.
+    # no_bid_size / no_ask_size: the order book only (with_sizes=True). Kalshi
+    # publishes bids on both sides and no asks: "a yes bid at 7c is the same
+    # as a no ask at 93c, with identical contract sizes" (docs.kalshi.com,
+    # Get Market Orderbook). So no_bid_size is the best NO bid level's size
+    # and no_ask_size the best YES bid level's size, by that equivalence.
+    yes_bid_size: float | None = None
+    yes_ask_size: float | None = None
+    no_bid_size: float | None = None
+    no_ask_size: float | None = None
+    last_price: float | None = None    # last trade, *_dollars convention
+    market_status: str | None = None   # venue `status`, verbatim
+    result: str | None = None          # venue `result`, verbatim ("" unsettled)
 
     @property
     def yes_means(self) -> str:
@@ -356,6 +445,12 @@ def _num(market: dict, field: str) -> float | None:
         return None
 
 
+def _verbatim_str(market: dict, field: str) -> str | None:
+    """The venue's string as sent ("" included), or None if absent/not a str."""
+    v = market.get(field)
+    return v if isinstance(v, str) else None
+
+
 def _is_half(x: float) -> bool:
     return abs(x - math.floor(x) - 0.5) < 1e-9
 
@@ -365,11 +460,28 @@ def _is_int(x: float) -> bool:
 
 
 def parse_contract(m: dict, *, spread: bool,
-                   fees: dict | None = None) -> LadderContract:
+                   fees: dict | None = None, team_total: bool = False,
+                   team_names: dict[str, str] | None = None) -> LadderContract:
     """Normalise one /markets row. Raises StrikeParseError rather than guess.
 
     fees: the series' {"fee_type", "fee_multiplier"} from fetch_series_fees,
-    attached verbatim to the contract; None leaves them None."""
+    attached verbatim to the contract; None leaves them None.
+
+    team_total=True (a TEAMTOTAL series such as KXNHLTEAMTOTAL; never
+    inferred, so every other caller parses exactly as before) also reads
+    which team the rung is for, and raises unless all of these hold:
+      - the contract has a strike (a structured row raises);
+      - the ticker is under its event (starts with event_ticker + "-");
+      - the ticker ends in -CODE<rung>, and rung == floor + 0.5;
+      - CODE is one of the event's two teams (the event ticker's matchup
+        segment starts or ends with it);
+      - the subtitle reads "<name> over <floor>", with no ":" (a prop);
+      - the subtitle's name is team_names[CODE]: team_names is the repo's
+        own {Kalshi code: subtitle name} table, and is REQUIRED with
+        team_total=True (ValueError without it), so the subtitle is always
+        bound to the code and never just copied."""
+    if team_total and team_names is None:
+        raise ValueError("team_total=True needs team_names {code: name}")
     ticker = m.get("ticker") or "?"
     stype = m.get("strike_type")
     floor = _num(m, "floor_strike")
@@ -385,12 +497,31 @@ def parse_contract(m: dict, *, spread: bool,
         "rules_primary": m.get("rules_primary") or "",
         "rules_secondary": m.get("rules_secondary") or "",
         "fee_type": (fees or {}).get("fee_type"),
-        "fee_multiplier": (fees or {}).get("fee_multiplier")}
+        "fee_multiplier": (fees or {}).get("fee_multiplier"),
+        "yes_bid_size": _num(m, "yes_bid_size_fp"),
+        "yes_ask_size": _num(m, "yes_ask_size_fp"),
+        # Same convention as the quotes: a price outside (0, 1), "0.0000"
+        # for no trade yet, is no price.
+        "last_price": _dollars(m, "last_price"),
+        "market_status": _verbatim_str(m, "status"),
+        "result": _verbatim_str(m, "result")}
+
+    if not spread and _SPREAD_TEXT_RE.search(sub):
+        raise StrikeParseError(f"{ticker}: 'wins by' text on a non-spread "
+                               f"contract: {sub!r}")
+    if team_total and spread:
+        raise StrikeParseError(f"{ticker}: team_total and spread together")
+    if team_total and not ticker.startswith((m.get("event_ticker") or "?") + "-"):
+        raise StrikeParseError(f"{ticker}: ticker is not under event "
+                               f"{m.get('event_ticker')!r}")
 
     if stype == "structured":
         if spread:
             raise StrikeParseError(f"{ticker}: structured contract on a "
                                    "spread series")
+        if team_total:
+            raise StrikeParseError(f"{ticker}: structured contract on a "
+                                   "team total series")
         if not sub:
             raise StrikeParseError(f"{ticker}: structured contract with no "
                                    "outcome name")
@@ -420,6 +551,12 @@ def parse_contract(m: dict, *, spread: bool,
                 f"strike {stype} {floor:g}")
 
     subject = sub.split(":", 1)[0].strip() if ":" in sub else None
+    if team_total:
+        code, name = _team_total_identity(ticker, m.get("event_ticker") or "",
+                                          sub, over, team_names)
+        return LadderContract(kind="over", over_line=over, team_code=code,
+                              spread_line=None, outcome=None, subject=name,
+                              **common)
     if not spread:
         return LadderContract(kind="over", over_line=over, team_code=None,
                               spread_line=None, outcome=None, subject=subject,
@@ -433,6 +570,37 @@ def parse_contract(m: dict, *, spread: bool,
     return LadderContract(kind="spread", over_line=over,
                           team_code=tm.group("code"), spread_line=-over,
                           outcome=None, subject=subject, **common)
+
+
+def _team_total_identity(ticker: str, event: str, sub: str, over: float,
+                         team_names: dict[str, str] | None,
+                         ) -> tuple[str, str]:
+    """(code, name) for a team-total rung, or StrikeParseError. The checks
+    are listed in parse_contract's docstring."""
+    tm = _TEAM_SUFFIX_RE.search(ticker)
+    if not tm:
+        raise StrikeParseError(f"{ticker}: team total without a -CODE<rung> "
+                               "ticker suffix")
+    code, rung = tm.group("code"), int(tm.group("rung"))
+    if abs(rung - (over + 0.5)) > 1e-9:
+        raise StrikeParseError(f"{ticker}: rung {rung} is not floor "
+                               f"{over:g} + 0.5")
+    em = _MATCHUP_RE.search(event)
+    matchup = em.group("matchup") if em else ""
+    if not (len(matchup) > len(code)
+            and (matchup.startswith(code) or matchup.endswith(code))):
+        raise StrikeParseError(f"{ticker}: team code {code} is not one of the "
+                               f"teams in event {event!r}")
+    who = _TEAM_OVER_RE.match(sub)
+    if not who:
+        raise StrikeParseError(f"{ticker}: team total subtitle is not "
+                               f"'<team> over <line>': {sub!r}")
+    name = who.group("who").strip()
+    want = (team_names or {}).get(code)        # None: code not in the table
+    if want != name:
+        raise StrikeParseError(f"{ticker}: subtitle names {name!r}, "
+                               f"team_names[{code!r}] is {want!r}")
+    return code, name
 
 
 def fetch_series_fees(series: str) -> dict | None:
@@ -452,11 +620,89 @@ def fetch_series_fees(series: str) -> dict | None:
             "fee_multiplier": sr.get("fee_multiplier")}
 
 
+# The venue's own `status` filter values on GET /markets. Note the filter is
+# not the field: status="settled" returns markets whose `status` reads
+# "finalized" (observed 2026-11-09). None sends no filter at all.
+LADDER_STATUSES = ("open", "closed", "settled", None)
+ORDERBOOK_BATCH = 100          # GET /markets/orderbooks takes 1-100 tickers
+
+
+def _best_size(levels: object) -> float | None:
+    """Size at the best (highest-priced) bid level, or None for an empty or
+    malformed side. Levels arrive as [[price, size], ...] strings, listed
+    worst first, so the best is picked by price, never by position."""
+    best: tuple[float, float] | None = None
+    for lvl in levels if isinstance(levels, list) else []:
+        try:
+            price, size = float(lvl[0]), float(lvl[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if best is None or price > best[0]:
+            best = (price, size)
+    return best[1] if best else None
+
+
+def _fetch_book_sizes(tickers: list[str]) -> tuple[dict, list[str]]:
+    """{ticker: (yes_best_bid_size, no_best_bid_size)} from the batch order
+    book, plus failure notes. One read per ORDERBOOK_BATCH tickers, riding
+    the per-page 429 retry and pacing. A failed batch costs that batch's
+    sizes, never the capture.
+
+    The tickers go as REPEATED `tickers=` keys. A comma-joined value is
+    answered 200 with one empty book keyed by the joined string (observed
+    2026-11-09), which would read as "no size" on every contract."""
+    out: dict = {}
+    notes: list[str] = []
+    for i in range(0, len(tickers), ORDERBOOK_BATCH):
+        batch = tickers[i:i + ORDERBOOK_BATCH]
+        if i:
+            _sleep(PAGE_PACING_SECONDS)
+        query = urllib.parse.urlencode([("tickers", t) for t in batch])
+        try:
+            data = _get_page(f"markets/orderbooks?{query}", {})
+        except Exception as e:  # noqa: BLE001
+            notes.append(_failure_note(f"orderbooks[{len(batch)}]", e))
+            continue
+        for ob in (data or {}).get("orderbooks") or []:
+            book = (ob or {}).get("orderbook_fp") or {}
+            out[(ob or {}).get("ticker")] = (_best_size(book.get("yes_dollars")),
+                                             _best_size(book.get("no_dollars")))
+    return out, notes
+
+
+def _with_book_sizes(contracts: list[LadderContract],
+                     ) -> tuple[list[LadderContract], str]:
+    sizes, notes = _fetch_book_sizes([c.ticker for c in contracts])
+    filled = []
+    for c in contracts:
+        if c.ticker not in sizes:
+            filled.append(c)
+            continue
+        yes_bid_sz, no_bid_sz = sizes[c.ticker]
+        filled.append(replace(
+            c, no_bid_size=no_bid_sz, no_ask_size=yes_bid_sz,
+            # the market object's own sizes win; the book only fills a gap
+            yes_bid_size=c.yes_bid_size if c.yes_bid_size is not None else yes_bid_sz,
+            yes_ask_size=c.yes_ask_size if c.yes_ask_size is not None else no_bid_sz))
+    missing = sum(1 for c in contracts if c.ticker not in sizes)
+    note = ""
+    if notes or missing:
+        note = (f"order book sizes unread for {missing} of {len(contracts)} "
+                f"contracts" + (f" ({'; '.join(notes[:3])})" if notes else ""))
+    return filled, note
+
+
 def fetch_ladder(series: str, event_ticker: str | None = None, *,
                  sport: str, spread: bool | None = None, strict: bool = True,
-                 status: str = "open",
+                 status: str | None = "open", with_sizes: bool = False,
+                 team_total: bool = False,
+                 team_names: dict[str, str] | None = None,
                  ) -> tuple[list[LadderContract] | None, SourceReport]:
     """Every contract on a Kalshi series (optionally one event), parsed.
+
+    team_total / team_names: passed to parse_contract for a TEAMTOTAL series
+    (team_names required with it, checked before any request). Never
+    inferred from the name. Team-total rungs then sort by team.
 
     Capture scope stays permanently decoupled from publication scope: this
     returns what the venue offers, and nothing about it says any of it may
@@ -481,10 +727,26 @@ def fetch_ladder(series: str, event_ticker: str | None = None, *,
     /series/{ticker} in the same call. A failed fee read does not fail the
     capture: the contracts come back with None fees, the note says so, and
     kalshi_ev_at_ask then refuses to claim EV on them.
+
+    status: "open" (default), "closed", "settled", or None for no filter;
+    anything else raises ValueError before a request is made. with_sizes:
+    also read the batch order book (one request per 100 contracts) to fill
+    no_bid_size / no_ask_size; a failed size read leaves them None and says
+    so in the note, never failing the capture. The YES sizes come from the
+    market list and the NO sizes from the book: two reads seconds apart, so
+    on a live book they can disagree (2026-11-09: 7 of 62 NBA game markets
+    at the same price showed a different size between the two reads). Treat
+    them as two observations, not one snapshot.
     """
+    if status not in LADDER_STATUSES:
+        raise ValueError(f"status must be one of {LADDER_STATUSES}, got {status!r}")
+    if team_total and team_names is None:
+        raise ValueError("team_total=True needs team_names {code: name}")
     if spread is None:
         spread = "SPREAD" in series.upper()
-    params = {"series_ticker": series, "status": status, "limit": 1000}
+    params = {"series_ticker": series, "limit": 1000}
+    if status is not None:
+        params["status"] = status
     if event_ticker:
         params["event_ticker"] = event_ticker
     market = "ladder"
@@ -499,7 +761,9 @@ def fetch_ladder(series: str, event_ticker: str | None = None, *,
     bad: list[str] = []
     for m in rows:
         try:
-            out.append(parse_contract(m, spread=spread, fees=fees))
+            out.append(parse_contract(m, spread=spread, fees=fees,
+                                      team_total=team_total,
+                                      team_names=team_names))
         except StrikeParseError:
             if strict:
                 raise
@@ -513,5 +777,47 @@ def fetch_ladder(series: str, event_ticker: str | None = None, *,
                      f"{' ...' if len(bad) > 5 else ''}")
     if rows and fees is None:
         parts.append("series fee terms unread: no EV on these contracts")
+    if with_sizes and out:
+        out, size_note = _with_book_sizes(out)
+        if size_note:
+            parts.append(size_note)
     return out, SourceReport(BOOK, sport, market, len(out), True,
                              "; ".join(parts))
+
+
+def fetch_market(ticker: str, *, sport: str, spread: bool | None = None,
+                 ) -> tuple[LadderContract | None, SourceReport]:
+    """One market by ticker, for settlement polling. Same parse as
+    fetch_ladder, same three read outcomes, never merged:
+
+      capture    -> (contract, ok=True)
+      empty read -> (None, ok=True): the venue answered without a market
+      failed     -> (None, ok=False): no answer, or a strike that cannot be
+                    read; a ticker the venue reports NOT FOUND (HTTP 404) is
+                    a failed read with the reason named, never an empty one
+
+    Fee terms are a series read and are not made here (fee_type and
+    fee_multiplier stay None): use fetch_series_fees when pricing. `spread`
+    defaults to whether the ticker's series contains SPREAD. Capture scope
+    stays permanently decoupled from publication scope.
+    """
+    if spread is None:
+        spread = "SPREAD" in ticker.upper().split("-", 1)[0]
+    market = "market"
+    try:
+        data = _get_page(f"markets/{urllib.parse.quote(ticker, safe='')}", {})
+    except Exception as e:  # noqa: BLE001
+        if getattr(e, "code", None) == 404:
+            return None, SourceReport(BOOK, sport, market, 0, False,
+                                      f"{ticker}: HTTP 404 not found")
+        return None, SourceReport(BOOK, sport, market, 0, False,
+                                  _failure_note(ticker, e))
+    m = (data or {}).get("market")
+    if not m:
+        return None, SourceReport(BOOK, sport, market, 0, True,
+                                  f"{ticker}: venue answered without a market")
+    try:
+        contract = parse_contract(m, spread=spread)
+    except StrikeParseError as e:
+        return None, SourceReport(BOOK, sport, market, 0, False, str(e))
+    return contract, SourceReport(BOOK, sport, market, 1, True, "")
