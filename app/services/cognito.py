@@ -10,9 +10,9 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
 import httpx
+import jwt
 from cachetools import TTLCache
-from jose import JWTError, jwt
-from jose.exceptions import ExpiredSignatureError
+from jwt import ExpiredSignatureError, PyJWTError
 
 from app.config import get_settings
 
@@ -99,7 +99,7 @@ class CognitoService:
             
             logger.warning(f"No matching key found for kid: {kid}")
             return None
-        except JWTError as e:
+        except PyJWTError as e:
             logger.error(f"Error parsing token header: {e}")
             return None
 
@@ -131,10 +131,12 @@ class CognitoService:
             # Verify the signature, issuer and expiry exactly as before. The
             # audience is checked by hand below, because Cognito puts the app
             # client in `aud` on an ID token and in `client_id` on an access
-            # token, and more than one app client is allowed.
+            # token, and more than one app client is allowed. A Google sign-in's
+            # ID token also carries `at_hash`; PyJWT does not compare it, and the
+            # site sends the ID token alone, so there is nothing to compare.
             claims = jwt.decode(
                 token,
-                signing_key,
+                jwt.PyJWK(signing_key, algorithm="RS256"),
                 algorithms=["RS256"],
                 issuer=self.settings.cognito_issuer,
                 options={
@@ -142,13 +144,11 @@ class CognitoService:
                     "verify_aud": False,
                     "verify_iss": True,
                     "verify_exp": True,
-                    "require_exp": True,
-                    "require_sub": True,
-                    # A Google-federated ID token carries `at_hash`, and the
-                    # site sends the ID token without its access token, so
-                    # python-jose cannot compare the two and refused every
-                    # Google sign-in. The signature already covers the claim.
-                    "verify_at_hash": False,
+                    # python-jose only checked that `iat` was a number. PyJWT also
+                    # refuses one in the future, so a server clock a second behind
+                    # Cognito would reject a brand new sign-in. Expiry still holds.
+                    "verify_iat": False,
+                    "require": ["exp", "iss", "sub", "token_use"],
                 },
             )
 
@@ -167,11 +167,11 @@ class CognitoService:
 
             logger.debug(f"Successfully validated token for user: {claims.get('sub')}")
             return claims
-            
+
         except ExpiredSignatureError:
             logger.warning("Token has expired")
             raise ValueError("Token has expired")
-        except JWTError as e:
+        except PyJWTError as e:
             logger.warning(f"JWT validation failed: {e}")
             raise ValueError(f"Token validation failed: {e}")
 

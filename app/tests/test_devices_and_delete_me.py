@@ -16,13 +16,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
+import jwt
 import pytest
 import stripe
 from botocore.exceptions import ClientError
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
-from jose import jwk, jwt
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -61,12 +61,8 @@ _private_pem = _key.private_bytes(
     serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
 ).decode()
 _public_jwk = {
-    **jwk.construct(
-        _key.public_key()
-        .public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
-        .decode(),
-        "RS256",
-    ).to_dict(),
+    **jwt.algorithms.RSAAlgorithm.to_jwk(_key.public_key(), as_dict=True),
+    "alg": "RS256",
     "kid": "k1",
     "use": "sig",
 }

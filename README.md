@@ -26,7 +26,7 @@ predictium-api/
 │   │   ├── billing.py       # GET/POST /billing/* endpoints
 │   │   └── webhooks.py      # POST /webhooks/stripe
 │   ├── services/
-│   │   ├── cognito.py       # JWT validation with python-jose
+│   │   ├── cognito.py       # JWT validation with PyJWT
 │   │   ├── stripe_service.py# Stripe customer/subscription management
 │   │   └── prediction_service.py # Read predictions from S3
 │   ├── models/

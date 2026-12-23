@@ -7,10 +7,10 @@ Cognito."""
 import asyncio
 import time
 
+import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from jose import jwk, jwt
 
 from app.config import get_settings
 from app.services.cognito import CognitoService
@@ -25,10 +25,10 @@ _key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 _private_pem = _key.private_bytes(
     serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
 ).decode()
-_public_pem = _key.public_key().public_bytes(
-    serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
-).decode()
-_public_jwk = {**jwk.construct(_public_pem, "RS256").to_dict(), "kid": "k1", "use": "sig"}
+_public_jwk = {
+    **jwt.algorithms.RSAAlgorithm.to_jwk(_key.public_key(), as_dict=True),
+    "alg": "RS256", "kid": "k1", "use": "sig",
+}
 
 
 @pytest.fixture
