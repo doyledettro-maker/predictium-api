@@ -6,7 +6,8 @@ from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -34,6 +35,11 @@ ONE_TIME_PLANS = {"pro_season"}
 
 # Plans eligible for free trial
 TRIAL_ELIGIBLE_PLANS = {"pro_weekly", "pro_monthly"}
+
+# Free-trial length for checkout, set on the server. No free trial is offered
+# today, so it is 0. The client's trial_days is ignored: a client that could
+# pick its own trial length could ask Stripe for up to two years free.
+CHECKOUT_TRIAL_DAYS = 0
 
 
 class SubscriptionResponse(BaseModel):
@@ -69,6 +75,8 @@ class CheckoutSessionRequest(BaseModel):
     plan: str  # "pro_weekly", "pro_monthly", "pro_season", "data_api"
     success_url: str
     cancel_url: str
+    # Ignored (kept so older clients that send it still validate). The trial
+    # length is CHECKOUT_TRIAL_DAYS, set on the server.
     trial_days: Optional[int] = None
 
 
@@ -207,11 +215,35 @@ async def redeem_coupon(
     )
     db.add(redemption)
     
-    # Increment coupon uses
-    coupon.current_uses += 1
-    
-    await db.commit()
-    
+    # Increment coupon uses in one conditional UPDATE, so concurrent
+    # redemptions cannot go past max_uses (the check above reads a value that
+    # another request may have changed since).
+    try:
+        claimed = await db.execute(
+            update(Coupon)
+            .where(
+                Coupon.code == code,
+                or_(Coupon.max_uses.is_(None), Coupon.max_uses == 0, Coupon.current_uses < Coupon.max_uses),
+            )
+            .values(current_uses=Coupon.current_uses + 1)
+            .execution_options(synchronize_session=False)
+        )
+        if claimed.rowcount != 1:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This coupon has reached its maximum uses",
+            )
+        await db.commit()
+    except IntegrityError:
+        # The (user_id, coupon_code) unique index caught a concurrent second
+        # redemption by the same user.
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You have already redeemed this coupon",
+        )
+
     return {
         "success": True,
         "message": f"Coupon applied! You now have {coupon.trial_days} days of {coupon.plan.title()} access.",
@@ -262,18 +294,26 @@ async def create_checkout_session(
     # Determine checkout mode
     mode = "payment" if request.plan in ONE_TIME_PLANS else "subscription"
 
-    # Determine trial days (only for eligible subscription plans)
-    trial_days = None
-    if request.trial_days and request.plan in TRIAL_ELIGIBLE_PLANS:
-        trial_days = request.trial_days
-
-    logger.info(f"Creating checkout for plan={request.plan}, mode={mode}, trial_days={trial_days}")
-
     # Get or create subscription record
     result = await db.execute(
         select(Subscription).where(Subscription.user_id == user.id)
     )
     subscription = result.scalar_one_or_none()
+
+    # Trial length comes from the server, and only a user who has never had a
+    # trial or a Stripe subscription gets one.
+    trial_days = None
+    if (
+        CHECKOUT_TRIAL_DAYS > 0
+        and request.plan in TRIAL_ELIGIBLE_PLANS
+        and (
+            subscription is None
+            or (not subscription.stripe_subscription_id and subscription.trial_ends_at is None)
+        )
+    ):
+        trial_days = CHECKOUT_TRIAL_DAYS
+
+    logger.info(f"Creating checkout for plan={request.plan}, mode={mode}, trial_days={trial_days}")
 
     if not subscription:
         subscription = Subscription(user_id=user.id)

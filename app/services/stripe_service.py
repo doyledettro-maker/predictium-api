@@ -265,7 +265,13 @@ class StripeService:
         )
         subscription = result.scalar_one_or_none()
         
-        if subscription:
+        if subscription and subscription.status == "canceled" and field(stripe_sub, "status") != "canceled":
+            # A canceled Stripe subscription never becomes active again, so an
+            # update that says otherwise is an older event delivered late (Stripe
+            # does not guarantee order). Applying it would give back premium
+            # after the cancellation.
+            logger.warning(f"Ignored stale update for canceled subscription: {subscription_id}")
+        elif subscription:
             price_id = stripe_sub["items"]["data"][0]["price"]["id"]
             subscription.plan = self._price_to_plan(price_id)
             subscription.status = self._stripe_status_to_internal(stripe_sub["status"])
