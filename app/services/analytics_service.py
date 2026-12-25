@@ -15,6 +15,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
+from app.services import cognito_accounts
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +53,47 @@ async def _signup_count(db: AsyncSession, start: date, end: date) -> int:
         """
     )
     return int((await db.execute(q, {"tz": TZ, "start": start, "end": end})).scalar() or 0)
+
+
+NEW_ACCOUNTS_TIMEOUT_S = 30
+
+
+async def _new_accounts_safe() -> list[date] | None:
+    """Each new confirmed Cognito account's Eastern day, or None when the
+    pool cannot be read in time. Never raises: the report goes out without it."""
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(cognito_accounts.load_new_account_days),
+            timeout=NEW_ACCOUNTS_TIMEOUT_S,
+        )
+    except (cognito_accounts.AccountsUnavailable, TimeoutError):
+        logger.warning("New account count unavailable; the report shows the old figure")
+        return None
+    except Exception as e:  # noqa: BLE001  the report must go out whatever the pool does
+        logger.warning("New account count unavailable (%s)", type(e).__name__)
+        return None
+
+
+def _new_accounts(days: list[date] | None, start: date, end: date) -> int | None:
+    if days is None:
+        return None
+    return cognito_accounts.count_in_range(days, start, end)
+
+
+def _signups_text(period: dict[str, Any]) -> str:
+    """The sign-up cell, e.g. 4 new accounts (0 first signed in).
+
+    `signups` (users rows, written on a first signed-in API call) stays as
+    it was; `new_accounts` is the confirmed Cognito count, None when the
+    pool could not be read. A report without the key reads as before."""
+    reached = period.get("signups", 0)
+    new = period.get("new_accounts")
+    if new is None:
+        if "new_accounts" in period:
+            return f"{reached} signups (new accounts unavailable)"
+        return f"{reached} signups"
+    noun = "account" if new == 1 else "accounts"
+    return f"{new} new {noun} ({reached} first signed in)"
 
 
 async def _top_list(
@@ -180,6 +222,282 @@ def _sport_country_line(s: dict[str, Any]) -> str:
         f"{s['sport']}: {s['views']:,} views · {s['visitors']:,} visitors · "
         f"{s['non_us_share'] * 100:.0f}% outside US (top: {_top_countries_text(s)})"
     )
+
+
+# --- Sign-up sources (Doyle, 2026-11-14) -----------------------------------
+# Which channel brought each new user. Nothing new is collected: the tracker
+# already logs a persistent visitor_id on every hit and the Cognito sub as
+# user_id once someone is signed in, so a user's visitor ids lead back to
+# their first visit (first touch), and the session of their first signed-in
+# hit leads back to the page that session landed on (the sign-up visit).
+# A user who cleared storage or switched devices before signing up has no
+# trail and reads "Unknown", never a guess.
+
+SIGNUP_CHANNELS = (
+    "X", "Search", "AI assistant", "Reddit", "Email", "Other site", "Direct", "Unknown",
+)
+_X_HOSTS = ("t.co", "x.com", "twitter.com", "mobile.twitter.com")
+# Checked before search so gemini.google.com is not read as Google search.
+_AI_HOSTS = (
+    "chatgpt.com", "chat.openai.com", "perplexity.ai", "gemini.google.com",
+    "claude.ai", "copilot.microsoft.com", "grok.com", "meta.ai", "you.com",
+)
+_SEARCH_HOSTS = (
+    "google.", "bing.com", "duckduckgo.com", "yahoo.com", "ecosia.org",
+    "search.brave.com", "baidu.com", "yandex.", "startpage.com",
+    "com.google.android.googlequicksearchbox",  # android-app:// referrer
+)
+# Checked before search, so Gmail and Yahoo Mail are not read as search.
+_EMAIL_HOSTS = (
+    "mail.google.com", "mail.yahoo.com", "outlook.live.com", "outlook.office.com",
+    "com.google.android.gm",  # the Gmail app (android-app:// referrer)
+)
+_PAID_SEARCH_MEDIUMS = ("cpc", "ppc", "paid", "paidsearch", "paid_search", "sem")
+# Our own pages and the sign-in round trip are not a source.
+_NOT_A_SOURCE_HOSTS = SELF_HOSTS + ("amazoncognito.com", "accounts.google.com")
+
+
+def referrer_host(referrer: Optional[str]) -> Optional[str]:
+    """'https://www.google.com/search?q=x' -> 'google.com'; None for empty."""
+    if not referrer:
+        return None
+    host = referrer.strip().lower()
+    if "://" in host:  # http, https, android-app ...
+        host = host.split("://", 1)[1]
+    host = host.split("/", 1)[0].split("?", 1)[0].split(":", 1)[0]
+    if host.startswith("www."):
+        host = host[4:]
+    return host or None
+
+
+def _host_matches(host: str, patterns: tuple[str, ...]) -> bool:
+    for p in patterns:
+        if p.endswith("."):
+            if host.startswith(p) or f".{p}" in f".{host}":
+                return True
+        elif host == p or host.endswith(f".{p}"):
+            return True
+    return False
+
+
+def classify_channel(
+    referrer: Optional[str], utm_source: Optional[str], utm_medium: Optional[str]
+) -> str:
+    """One channel per visit. UTM tags win over the referrer because our own
+    links carry them (the X threads tag utm_source=x)."""
+    src = (utm_source or "").strip().lower()
+    med = (utm_medium or "").strip().lower()
+    if src:
+        if src in ("x", "twitter", "t.co", "x.com"):
+            return "X"
+        if src == "reddit":
+            return "Reddit"
+        if src in ("email", "newsletter") or med in ("email", "newsletter"):
+            return "Email"
+        if src in ("chatgpt", "chatgpt.com", "openai", "perplexity", "gemini", "claude"):
+            return "AI assistant"
+        if src in ("google", "bing", "duckduckgo") and (
+            med in ("organic", "") or med in _PAID_SEARCH_MEDIUMS
+        ):
+            return "Search"
+        return "Other site"
+    host = referrer_host(referrer)
+    if host is None or _host_matches(host, _NOT_A_SOURCE_HOSTS):
+        return "Direct"
+    if _host_matches(host, _X_HOSTS):
+        return "X"
+    if _host_matches(host, _AI_HOSTS):
+        return "AI assistant"
+    if _host_matches(host, _EMAIL_HOSTS):
+        return "Email"
+    if _host_matches(host, _SEARCH_HOSTS):
+        return "Search"
+    if _host_matches(host, ("reddit.com", "redd.it")):
+        return "Reddit"
+    return "Other site"
+
+
+def _touch(row: Any, prefix: str) -> Optional[dict[str, Any]]:
+    ts = getattr(row, f"{prefix}_ts")
+    if ts is None:
+        return None
+    referrer = getattr(row, f"{prefix}_referrer")
+    utm_source = getattr(row, f"{prefix}_utm_source")
+    utm_medium = getattr(row, f"{prefix}_utm_medium")
+    return {
+        "at": ts.isoformat(),
+        "path": getattr(row, f"{prefix}_path"),
+        "referrer_host": referrer_host(referrer),
+        "utm_source": utm_source,
+        "utm_medium": utm_medium,
+        "utm_campaign": getattr(row, f"{prefix}_utm_campaign"),
+        "channel": classify_channel(referrer, utm_source, utm_medium),
+    }
+
+
+SIGNUP_LOOKBACK_DAYS = 180
+
+
+async def _signup_attribution(
+    db: AsyncSession, start: date, end: date
+) -> list[dict[str, Any]]:
+    """One row per user who signed up on local dates [start, end], keyed by
+    Cognito sub. The sign-up time is users.created_at.
+
+    Only hits strictly BEFORE the user's first signed-in hit count as a
+    visit: that hit is usually the return from the sign-in round trip
+    (/dashboard from the Cognito or Google host), so counting it read every
+    new-device sign-up as Direct on /dashboard (#21 review). A user with no
+    earlier hit has no trail and reads "Unknown".
+
+    Every page_views scan is bounded to SIGNUP_LOOKBACK_DAYS before the
+    window, so the cost follows the window, not all-time history (#21
+    review: four unbounded scans, 424 ms on 600k rows). `recent` is NOT
+    MATERIALIZED so the planner pushes the joins into it; materialized,
+    the plan crosses Postgres's JIT threshold (about 1,030 ms against
+    341 ms on 600k rows, #22 review).
+
+    Known limit: page views were first logged around 2026-07. Once a window
+    starts more than 180 days after that (about 2027-01-08), a user whose
+    true first visit is older than the lookback shows their earliest visit
+    inside it as the first visit. Widen SIGNUP_LOOKBACK_DAYS deliberately if
+    that matters; it is not an error."""
+    scan_from = datetime.combine(
+        start - timedelta(days=SIGNUP_LOOKBACK_DAYS), datetime.min.time(), tzinfo=timezone.utc
+    )
+    q = text(
+        f"""
+        WITH new_users AS (
+            SELECT cognito_id AS user_id, created_at
+            FROM users
+            WHERE {_local_date_expr('created_at')} BETWEEN :start AND :end
+        ),
+        recent AS NOT MATERIALIZED (
+            SELECT ts, path, referrer, utm_source, utm_medium, utm_campaign,
+                   visitor_id, session_id, user_id
+            FROM page_views
+            WHERE ts >= :scan_from AND NOT is_bot
+        ),
+        first_auth AS (
+            SELECT DISTINCT ON (pv.user_id)
+                   pv.user_id, pv.ts AS signed_in_at, pv.session_id
+            FROM recent pv
+            JOIN new_users n ON n.user_id = pv.user_id
+            ORDER BY pv.user_id, pv.ts
+        ),
+        user_visitors AS (
+            SELECT DISTINCT pv.user_id, pv.visitor_id
+            FROM recent pv
+            JOIN new_users n ON n.user_id = pv.user_id
+            WHERE pv.visitor_id IS NOT NULL
+        ),
+        first_touch AS (
+            SELECT DISTINCT ON (v.user_id)
+                   v.user_id, pv.ts, pv.path, pv.referrer,
+                   pv.utm_source, pv.utm_medium, pv.utm_campaign
+            FROM user_visitors v
+            JOIN first_auth fa ON fa.user_id = v.user_id
+            JOIN recent pv ON pv.visitor_id = v.visitor_id
+            WHERE pv.ts < fa.signed_in_at
+            ORDER BY v.user_id, pv.ts
+        ),
+        signup_visit AS (
+            SELECT DISTINCT ON (fa.user_id)
+                   fa.user_id, pv.ts, pv.path, pv.referrer,
+                   pv.utm_source, pv.utm_medium, pv.utm_campaign
+            FROM first_auth fa
+            JOIN recent pv ON pv.session_id = fa.session_id
+            WHERE fa.session_id IS NOT NULL AND pv.ts < fa.signed_in_at
+            ORDER BY fa.user_id, pv.ts
+        )
+        SELECT n.user_id, n.created_at,
+               ft.ts AS ft_ts, ft.path AS ft_path, ft.referrer AS ft_referrer,
+               ft.utm_source AS ft_utm_source, ft.utm_medium AS ft_utm_medium,
+               ft.utm_campaign AS ft_utm_campaign,
+               sv.ts AS sv_ts, sv.path AS sv_path, sv.referrer AS sv_referrer,
+               sv.utm_source AS sv_utm_source, sv.utm_medium AS sv_utm_medium,
+               sv.utm_campaign AS sv_utm_campaign
+        FROM new_users n
+        LEFT JOIN first_touch ft ON ft.user_id = n.user_id
+        LEFT JOIN signup_visit sv ON sv.user_id = n.user_id
+        ORDER BY n.created_at DESC
+        """
+    )
+    rows = (
+        await db.execute(q, {"tz": TZ, "start": start, "end": end, "scan_from": scan_from})
+    ).all()
+    out = []
+    for r in rows:
+        first = _touch(r, "ft")
+        signup = _touch(r, "sv")
+        out.append({
+            "user_id": r.user_id,
+            "signed_up_at": r.created_at.isoformat(),
+            "channel": first["channel"] if first else "Unknown",
+            "first_visit": first,
+            "signup_visit": signup,
+        })
+    return out
+
+
+def summarize_signup_sources(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Counts by first-visit channel (fixed order, zeros dropped) plus the
+    first pages those users landed on. No emails and no user ids."""
+    counts = {c: 0 for c in SIGNUP_CHANNELS}
+    landings: dict[str, int] = {}
+    for r in rows:
+        counts[r["channel"]] = counts.get(r["channel"], 0) + 1
+        first = r.get("first_visit")
+        if first and first.get("path"):
+            landings[first["path"]] = landings.get(first["path"], 0) + 1
+    return {
+        "signups": len(rows),
+        "by_channel": [{"channel": c, "signups": n} for c, n in counts.items() if n],
+        "first_pages": [
+            {"path": p, "signups": n}
+            for p, n in sorted(landings.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+        ],
+    }
+
+
+async def get_signup_sources(db: AsyncSession, days: int = 90) -> dict[str, Any]:
+    days = max(1, min(int(days), 366))
+    today = _now_local_date()
+    rows = await _signup_attribution(db, today - timedelta(days=days - 1), today)
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "timezone": TZ,
+        "days": days,
+        "summary": summarize_signup_sources(rows),
+        "users": rows,
+    }
+
+
+SIGNUP_SOURCES_UNAVAILABLE: dict[str, Any] = {"unavailable": True, "signups": 0, "by_channel": [], "first_pages": []}
+
+
+async def _signup_sources_summary_safe(db: AsyncSession, start: date, end: date) -> dict[str, Any]:
+    """The report's sign-up summary, never its failure. A savepoint keeps a
+    failed statement from aborting the report's own transaction (#21
+    review); the error is logged and the summary reads unavailable."""
+    try:
+        async with db.begin_nested():
+            rows = await _signup_attribution(db, start, end)
+        return summarize_signup_sources(rows)
+    except Exception:
+        logger.exception("Sign-up sources failed; the report goes out without them")
+        return dict(SIGNUP_SOURCES_UNAVAILABLE)
+
+
+def _signup_sources_line(summary: dict[str, Any]) -> str:
+    """'X 2 · Search 1 · Unknown 1 (first pages: /blog/x 2, /nfl 1)'."""
+    if summary.get("unavailable"):
+        return "not available today (see API logs)"
+    if not summary.get("signups"):
+        return "no sign-ups"
+    channels = " · ".join(f"{c['channel']} {c['signups']}" for c in summary["by_channel"])
+    pages = ", ".join(f"{p['path']} {p['signups']}" for p in summary.get("first_pages", []))
+    return f"{channels} (first pages: {pages})" if pages else channels
 
 
 # Normalize a referrer URL to its host in SQL (strip scheme, path, www.)
@@ -547,22 +865,28 @@ async def build_daily_report(db: AsyncSession, report_date: Optional[date] = Non
     month_start = date(report_date.year, report_date.month, 1)
     jan1 = date(report_date.year, 1, 1)
 
+    account_days = await _new_accounts_safe()
+
     day = await _count_range(db, report_date, report_date)
     day["bot_hits"] = sum(b["hits"] for b in await _bot_hits(db, report_date, report_date))
     day["signups"] = await _signup_count(db, report_date, report_date)
+    day["new_accounts"] = _new_accounts(account_days, report_date, report_date)
     day["direct_one_page"] = await _direct_one_page_visitors(db, report_date, report_date)
 
     prev = await _count_range(db, prev_day, prev_day)
 
     last7 = await _count_range(db, week_ago, report_date)
     last7["signups"] = await _signup_count(db, week_ago, report_date)
+    last7["new_accounts"] = _new_accounts(account_days, week_ago, report_date)
     prev7 = await _count_range(db, prev_week_start, prev_week_end)
 
     mtd = await _count_range(db, month_start, report_date)
     mtd["signups"] = await _signup_count(db, month_start, report_date)
+    mtd["new_accounts"] = _new_accounts(account_days, month_start, report_date)
 
     ytd = await _count_range(db, jan1, report_date)
     ytd["signups"] = await _signup_count(db, jan1, report_date)
+    ytd["new_accounts"] = _new_accounts(account_days, jan1, report_date)
 
     return {
         "date": report_date.isoformat(),
@@ -591,6 +915,7 @@ async def build_daily_report(db: AsyncSession, report_date: Optional[date] = Non
         # Seven days, not one: a single day per sport per country is too
         # thin to read.
         "sport_countries_7d": await _sport_countries(db, week_ago, report_date),
+        "signup_sources_7d": await _signup_sources_summary_safe(db, week_ago, report_date),
         "bots": await _bot_hits(db, report_date, report_date, limit=10),
         "anomaly_signals": {
             "direct_one_page": day["direct_one_page"],
@@ -774,10 +1099,10 @@ def render_report_html(report: dict[str, Any]) -> str:
       <th style="{th}">Period</th><th style="{thr}">Page views</th>
       <th style="{thr}">Visitors</th><th style="{thr}">Signups</th>
     </tr>
-    {row(f"{report['date']} (vs prev day {_pct_change(day['pageviews'], prev['pageviews'])})", day['pageviews'], day['visitors'], day['signups'])}
-    {row(f"Last 7 days (vs prior 7d {_pct_change(last7['pageviews'], prev7['pageviews'])})", last7['pageviews'], last7['visitors'], last7['signups'])}
-    {row("Month to date", mtd['pageviews'], mtd['visitors'], mtd['signups'])}
-    {row("Year to date", ytd['pageviews'], ytd['visitors'], ytd['signups'])}
+    {row(f"{report['date']} (vs prev day {_pct_change(day['pageviews'], prev['pageviews'])})", day['pageviews'], day['visitors'], _signups_text(day))}
+    {row(f"Last 7 days (vs prior 7d {_pct_change(last7['pageviews'], prev7['pageviews'])})", last7['pageviews'], last7['visitors'], _signups_text(last7))}
+    {row("Month to date", mtd['pageviews'], mtd['visitors'], _signups_text(mtd))}
+    {row("Year to date", ytd['pageviews'], ytd['visitors'], _signups_text(ytd))}
   </table>
 
   <p style="margin:16px 0 4px"><b>Views per day</b></p>
@@ -807,6 +1132,9 @@ def render_report_html(report: dict[str, Any]) -> str:
     {sport_rows}
   </table>
 
+  <p style="margin:16px 0 4px"><b>Sign-ups by source, last 7 days (where each new user first came from)</b></p>
+  <p style="margin:0">{_signup_sources_line(report.get("signup_sources_7d", {}))}</p>
+
   <p style="color:#999;font-size:12px;margin-top:20px">
     Full dashboard: <a href="https://www.predictium.ai/admin/traffic">predictium.ai/admin/traffic</a>
   </p>
@@ -830,7 +1158,7 @@ def send_report_email(report: dict[str, Any]) -> bool:
     day = report["day"]
     subject = (
         f"Predictium traffic {report['date']}: {day['pageviews']} views, "
-        f"{day['visitors']} visitors, {day.get('signups', 0)} signups"
+        f"{day['visitors']} visitors, {_signups_text(day)}"
     )
     ses.send_email(
         Source=settings.report_email_from,
@@ -879,7 +1207,7 @@ def render_report_slack(report: dict[str, Any]) -> dict[str, Any]:
     text_lines = [
         f"*Predictium Traffic — {report['date']}* (US Eastern, bots excluded)",
         f"Yesterday: *{day['pageviews']:,}* views · {day['visitors']:,} visitors · "
-        f"{day.get('signups', 0)} signups ({_pct_change(day['pageviews'], prev['pageviews'])} vs prior day)",
+        f"{_signups_text(day)} ({_pct_change(day['pageviews'], prev['pageviews'])} vs prior day)",
         f"Last 7d: {last7['pageviews']:,} views ({_pct_change(last7['pageviews'], prev7['pageviews'])} vs prior 7d) · "
         f"MTD {mtd['pageviews']:,} · YTD {ytd['pageviews']:,}",
         f"*Views per day:*\n{views_chart}",
@@ -890,6 +1218,7 @@ def render_report_slack(report: dict[str, Any]) -> dict[str, Any]:
         f"*Top referrers:*\n{refs}",
         f"*Top countries:*\n{countries}",
         f"*By sport, last 7 days (share of views from outside the US):*\n{by_sport}",
+        f"*Sign-ups by source, last 7 days:* {_signup_sources_line(report.get('signup_sources_7d', {}))}",
         "<https://www.predictium.ai/admin/traffic|Full dashboard →>",
     ]
     return {"text": "\n".join(text_lines)}

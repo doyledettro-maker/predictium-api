@@ -10,9 +10,9 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
 import httpx
+import jwt
 from cachetools import TTLCache
-from jose import JWTError, jwt
-from jose.exceptions import ExpiredSignatureError
+from jwt import ExpiredSignatureError, PyJWTError
 
 from app.config import get_settings
 
@@ -99,7 +99,7 @@ class CognitoService:
             
             logger.warning(f"No matching key found for kid: {kid}")
             return None
-        except JWTError as e:
+        except PyJWTError as e:
             logger.error(f"Error parsing token header: {e}")
             return None
 
@@ -128,71 +128,75 @@ class CognitoService:
             raise ValueError("Unable to find appropriate signing key")
         
         try:
-            # Verify and decode the token
+            # Verify the signature, issuer and expiry exactly as before. The
+            # audience is checked by hand below, because Cognito puts the app
+            # client in `aud` on an ID token and in `client_id` on an access
+            # token, and more than one app client is allowed. A Google sign-in's
+            # ID token also carries `at_hash`; PyJWT does not compare it, and the
+            # site sends the ID token alone, so there is nothing to compare.
             claims = jwt.decode(
                 token,
-                signing_key,
+                jwt.PyJWK(signing_key, algorithm="RS256"),
                 algorithms=["RS256"],
-                audience=self.settings.cognito_client_id,
                 issuer=self.settings.cognito_issuer,
                 options={
                     "verify_signature": True,
-                    "verify_aud": True,
+                    "verify_aud": False,
                     "verify_iss": True,
                     "verify_exp": True,
-                    "require_exp": True,
-                    "require_sub": True,
+                    # python-jose only checked that `iat` was a number. PyJWT also
+                    # refuses one in the future, so a server clock a second behind
+                    # Cognito would reject a brand new sign-in. Expiry still holds.
+                    "verify_iat": False,
+                    "require": ["exp", "iss", "sub", "token_use"],
                 },
             )
-            
-            # Validate token_use claim (should be "id" for ID tokens)
+
+            allowed = self.settings.cognito_client_id_allowlist
             token_use = claims.get("token_use")
-            if token_use not in ("id", "access"):
+            if token_use == "id":
+                aud = claims.get("aud")
+                audiences = aud if isinstance(aud, list) else [aud]
+                if not any(isinstance(a, str) and a in allowed for a in audiences):
+                    raise ValueError("Token audience is not an allowed client")
+            elif token_use == "access":
+                if claims.get("client_id") not in allowed:
+                    raise ValueError("Token client_id is not an allowed client")
+            else:
                 raise ValueError(f"Invalid token_use: {token_use}")
-            
+
             logger.debug(f"Successfully validated token for user: {claims.get('sub')}")
             return claims
-            
+
         except ExpiredSignatureError:
             logger.warning("Token has expired")
             raise ValueError("Token has expired")
-        except JWTError as e:
+        except PyJWTError as e:
             logger.warning(f"JWT validation failed: {e}")
             raise ValueError(f"Token validation failed: {e}")
 
     async def get_user_info(self, token: str) -> Dict[str, str]:
         """
-        Extract user info from a validated token.
-        
-        Args:
-            token: The JWT token to extract info from.
-            
-        Returns:
-            Dict with 'sub' (user ID) and 'email' keys.
-            
+        Extract user info ('sub' and 'email') from a validated token.
+
         Raises:
             ValueError: If token validation fails or required claims are missing.
         """
-        claims = await self.validate_token(token)
-        
-        sub = claims.get("sub")
-        email = claims.get("email")
-        
-        if not sub:
-            raise ValueError("Token missing 'sub' claim")
-        if not email:
-            # Try to get email from cognito:username if email isn't present
-            email = claims.get("cognito:username", "")
-        
-        return {
-            "sub": sub,
-            "email": email,
-        }
+        return user_info_from_claims(await self.validate_token(token))
 
     async def close(self) -> None:
         """Close the HTTP client."""
         if self._http_client and not self._http_client.is_closed:
             await self._http_client.aclose()
+
+
+def user_info_from_claims(claims: Dict[str, Any]) -> Dict[str, str]:
+    """The 'sub' and 'email' of verified claims (email falls back to the username)."""
+    sub = claims.get("sub")
+    if not sub:
+        raise ValueError("Token missing 'sub' claim")
+    email = claims.get("email") or claims.get("cognito:username", "")
+    return {"sub": sub, "email": email}
 
 
 # Global service instance

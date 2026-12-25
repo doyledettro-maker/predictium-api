@@ -5,6 +5,7 @@ Auth model: all endpoints are server-to-server, guarded by the shared
 secret header `X-Analytics-Key` (ANALYTICS_INGEST_KEY). The Next.js app
 holds the key server-side; browsers never see it.
 """
+import hmac
 import logging
 from datetime import date
 from typing import Optional
@@ -35,7 +36,9 @@ def require_analytics_key(x_analytics_key: Optional[str] = Header(None)) -> None
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Analytics is not configured (ANALYTICS_INGEST_KEY unset)",
         )
-    if x_analytics_key != settings.analytics_ingest_key:
+    if not hmac.compare_digest(
+        (x_analytics_key or "").encode(), settings.analytics_ingest_key.encode()
+    ):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid analytics key")
 
 
@@ -146,6 +149,17 @@ async def get_stats(
     _: None = Depends(require_analytics_key),
 ):
     return await analytics_service.get_stats(db)
+
+
+@router.get("/signup-sources")
+async def get_signup_sources(
+    days: int = 90,
+    db: AsyncSession = Depends(get_db),
+    _: None = Depends(require_analytics_key),
+):
+    """Per-user sign-up attribution for the admin Users page, keyed by
+    Cognito sub (no emails). `days` is clamped to 1..366."""
+    return await analytics_service.get_signup_sources(db, days)
 
 
 @router.get("/report")
