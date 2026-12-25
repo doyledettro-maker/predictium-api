@@ -4,8 +4,13 @@ import logging
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
+from app.db.database import get_db
 from app.dependencies import get_current_user, get_current_user_with_db
+from app.models.subscription import Subscription
 from app.models.user import User
 from app.services.game_detail_serializer import serialize_game_detail
 from app.services.prediction_service import is_valid_game_id, prediction_service
@@ -15,7 +20,24 @@ router = APIRouter(prefix="/predictions", tags=["Predictions"])
 logger = logging.getLogger(__name__)
 
 
-@router.get("/latest")
+async def needs_pro_once_on_sale(
+    user_info: Dict[str, str] = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    """The same gate as the game detail: from the moment any Pro or bundle
+    plan has a price, only the `pro` product opens it. Until then anyone
+    signed in may read, and the database is not asked."""
+    if not get_settings().pro_on_sale:
+        return
+    user = await get_current_user_with_db(user_info, db)
+    subscription = (
+        await db.execute(select(Subscription).where(Subscription.user_id == user.id))
+    ).scalar_one_or_none()
+    if not (subscription and subscription.has_premium_access):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="NBA predictions need the Pro plan.")
+
+
+@router.get("/latest", dependencies=[Depends(needs_pro_once_on_sale)])
 async def get_latest_predictions(
     user_info: Dict[str, str] = Depends(get_current_user),
 ) -> Dict[str, Any]:
@@ -29,12 +51,13 @@ async def get_latest_predictions(
     their `lead_forecast` and `lead_forecast_reason` markers beside their
     model numbers. This endpoint does no lead-time filtering of its own.
     
-    Requires authentication.
+    Requires authentication, and the `pro` product once Pro is on sale.
     
     Returns:
         BackendPredictionResponse structure.
         
     Raises:
+        HTTPException(403): Pro is on sale and the user does not hold it.
         HTTPException(503): If predictions are unavailable.
     """
     # Log access for auditing

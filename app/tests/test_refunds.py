@@ -81,12 +81,98 @@ def test_nor_does_one_while_the_new_period_is_still_unpaid(world, monkeypatch): 
     assert state(world) == (["pro"], "past_due", True) and world.stripe.canceled == []
 
 
-def test_a_plan_switch_in_the_period_is_part_of_what_was_paid(world, monkeypatch):  # noqa: F811
+def test_a_second_charge_in_the_period_is_part_of_what_was_paid(world, monkeypatch):  # noqa: F811
     first = start(world)
-    extra = world.stripe.bill("sub_1", int(time.time()) - DAY, 3000)  # moved up to the bundle
+    extra = world.stripe.bill("sub_1", int(time.time()) - DAY, 3000)
     tell(world, monkeypatch, world.stripe.refund(extra))
-    assert state(world)[0] and world.stripe.canceled == []
+    assert state(world) == OPEN and world.stripe.canceled == []
     tell(world, monkeypatch, world.stripe.refund(first))
+    assert state(world) == OVER
+
+
+def monthly_to_annual(w):  # noqa: F811
+    """$39.99 for a month, then a switch to annual on day 2: $349.99, less
+    the $37.99 left of the month, so $312.00 by card."""
+    now = int(time.time())
+    month = start(w, price="price_ten_y", plan="tennis_annual", days_ago=1)
+    w.stripe.invoices.clear()
+    month = w.stripe.bill("sub_1", now - 3 * DAY, 3999)
+    return month, w.stripe.bill("sub_1", now - DAY, 31200, lines=[-3799, 34999], intent="pi_switch")
+
+
+CREDIT = {
+    "the $312.00 of a switch to annual": lambda w: monthly_to_annual(w)[1],
+    "the month whose rest paid for the switch": lambda w: monthly_to_annual(w)[0],
+    "a card part beside $35 of credit": lambda w: start_with(w, 499, total=3999, balance=-3500),
+    "a $5 extra when credit paid the rest": lambda w: extra_beside_credit(w),
+    "a proration line alone": lambda w: start_with(w, 1499, proration=True),
+    "an invoice with more lines than we see": lambda w: start_with(w, 1499, more=True),
+    "a part paid outside Stripe": lambda w: start_with(w, 1000, total=1499),
+    "credit left over": lambda w: start_with(w, 1499, left=-500),
+}
+
+
+def start_with(w, amount, total=None, balance=0, proration=False, more=False, left=0):
+    start(w)
+    w.stripe.invoices.clear()
+    intent = w.stripe.bill("sub_1", int(time.time()) - 5 * DAY, amount, total=total, balance=balance)
+    [invoice] = w.stripe.invoices.values()
+    invoice["lines"]["has_more"], invoice["ending_balance"] = more, left
+    if proration:
+        invoice["lines"]["data"][0]["parent"] = {"subscription_item_details": {"proration": True}}
+    return intent
+
+
+def extra_beside_credit(w):
+    start_with(w, 0, total=3999, balance=-3999)
+    return w.stripe.bill("sub_1", int(time.time()) - DAY, 500)
+
+
+@pytest.mark.parametrize("case", CREDIT)
+def test_where_credit_was_used_a_refund_cancels_nobody(world, monkeypatch, caplog, case):  # noqa: F811
+    """Refunding all the card paid is not refunding all they paid. A person
+    who may still be owed their plan keeps it until somebody has looked."""
+    intent = CREDIT[case](world)
+    before = state(world)
+    assert before[0]
+    for kind in EVENTS:
+        assert tell(world, monkeypatch, world.stripe.refund(intent) if kind == EVENTS[0] else world.stripe.refunds[0],
+                    kind).status_code == 200
+    assert state(world) == before and world.stripe.canceled == []
+    assert "ALERT refund on sub_1" in caplog.text and "Nothing was changed" in caplog.text
+    # The same at checkout: still theirs, so no second subscription.
+    assert world.client.post("/billing/create-checkout-session", json={"plan": "pro_monthly"}).status_code == 409
+    assert world.stripe.canceled == []
+
+
+def test_credit_without_a_refund_is_nobodys_business(world, caplog):  # noqa: F811
+    monthly_to_annual(world)
+    assert world.client.post("/billing/create-checkout-session", json={"plan": "pro_monthly"}).status_code == 409
+    assert "ALERT" not in caplog.text
+
+
+def test_an_unclear_refund_no_event_reported_is_found_at_checkout(world, caplog):  # noqa: F811
+    world.stripe.refund(monthly_to_annual(world)[1])
+    assert world.client.post("/billing/create-checkout-session", json={"plan": "pro_monthly"}).status_code == 409
+    assert world.stripe.canceled == [] and "ALERT refund on sub_1" in caplog.text
+
+
+def test_one_payment_for_two_invoices_counts_once(world, monkeypatch, caplog):  # noqa: F811
+    # Both in this period: $14.99 and $30.00 in one payment of $44.99.
+    intent = start(world)
+    world.stripe.bill("sub_1", int(time.time()) - 4 * DAY, 3000, intent=intent)
+    tell(world, monkeypatch, world.stripe.refund(intent, 3000))  # counted twice it would look like all of it
+    assert state(world) == OPEN and world.stripe.canceled == []
+    tell(world, monkeypatch, world.stripe.refund(intent, 1499))
+    assert state(world) == OVER and "ALERT" not in caplog.text
+
+
+def test_a_payment_shared_with_an_earlier_period_needs_a_person(world, monkeypatch, caplog):  # noqa: F811
+    intent = start(world)
+    world.stripe.bill("sub_1", int(time.time()) - 35 * DAY, 1499, intent=intent)
+    tell(world, monkeypatch, world.stripe.refund(intent, 1499))  # which of the two was it for?
+    assert state(world) == OPEN and "ALERT refund on sub_1" in caplog.text
+    tell(world, monkeypatch, world.stripe.refund(intent, 1499))  # now it is both
     assert state(world) == OVER
 
 
@@ -191,7 +277,7 @@ def test_a_refund_in_another_currency_is_left_to_a_person(world, monkeypatch, ca
     refund = world.stripe.refund(start(world))
     refund["currency"] = "eur"
     tell(world, monkeypatch, refund)
-    assert state(world) == OPEN and "ALERT refund re_1 is in another currency" in caplog.text
+    assert state(world) == OPEN and "ALERT refund on sub_1" in caplog.text
 
 
 def test_refunds_that_are_not_ours_are_left_alone(world, monkeypatch, caplog):  # noqa: F811

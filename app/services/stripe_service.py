@@ -69,6 +69,14 @@ class StripeRecordMissing(Exception):
     not that a subscription ended, and not that a customer may buy again."""
 
 
+class RefundState(NamedTuple):
+    """How much of the current period's money has gone back."""
+
+    full: bool  # all of it, beyond doubt
+    given_back: bool  # some of it
+    plain: bool  # paid with money alone, so the refunds can be weighed
+
+
 class CustomerState(NamedTuple):
     """What Stripe says about one of our users."""
 
@@ -103,6 +111,23 @@ def _invoice_subscription(invoice: Any) -> Optional[str]:
     or the one before 2025-03-31."""
     details = _get(_get(invoice, "parent", {}), "subscription_details", {})
     return _get(invoice, "subscription") or _get(details, "subscription")
+
+
+def _paid_in_money(invoice: Any, parts: List[Any]) -> bool:
+    """Whether an invoice was paid by its payments alone, with no credit: no
+    account balance in play, no credit or proration line, and nothing left
+    over between what it cost and what was paid."""
+    lines = _get(invoice, "lines", {})
+    for line in _get(lines, "data", []):
+        details = _get(_get(line, "parent", {}), "subscription_item_details", {})
+        if _get(line, "amount", 0) < 0 or _get(line, "proration", False) or _get(details, "proration", False):
+            return False
+    return (
+        not _get(lines, "has_more", False)
+        and not _get(invoice, "starting_balance", 0)
+        and not _get(invoice, "ending_balance", 0)
+        and sum(_get(p, "amount_paid", 0) for p in parts) == _get(invoice, "total", 0)
+    )
 
 
 def _is_live(stripe_sub: Any) -> bool:
@@ -263,40 +288,73 @@ class StripeService:
             since[sub["id"]] = _ts(when) or datetime.now(timezone.utc)
         return since
 
-    def period_refunded(self, sub: Any) -> bool:
-        """Whether everything paid for the current period has been given back.
+    def period_refund(self, sub: Any) -> RefundState:
+        """What has been given back of the money paid for the current period.
 
-        Several partial refunds count once they add up to all of it. A refund
-        for an earlier period does not, and one that is pending, failed or
-        canceled is not money given back.
+        Several partial refunds are full once they add up to all of it. A
+        refund for an earlier period does not count, and one that is pending,
+        failed or canceled is not money given back.
+
+        It only says "full" when that is beyond doubt. As soon as account
+        credit had a part in the period (a plan switch, a balance), refunding
+        everything the card paid is not refunding everything they paid.
         """
         start = _period_start(sub)
         if not start:
-            return False
-        paid = refunded = 0
-        # The renewal's invoice and any for a plan switch since. An hour of
-        # slack: the first is made at the very second the period starts.
-        for invoice in _get(
-            stripe.Invoice.list(subscription=sub["id"], status="paid", created={"gte": start - 3600}, limit=100),
-            "data", [],
-        ):
-            for part in _get(stripe.InvoicePayment.list(invoice=invoice["id"], status="paid", limit=100), "data", []):
-                paid += _get(part, "amount_paid", 0)
+            return RefundState(full=False, given_back=False, plain=True)
+        # An hour of slack: the renewal's invoice is made at the very second
+        # the period starts.
+        invoices = stripe.Invoice.list(
+            subscription=sub["id"], status="paid", created={"gte": start - 3600}, limit=100
+        )
+        plain = not _get(invoices, "has_more", False)
+        paid: Dict[str, int] = {}  # by payment: one may cover two invoices
+        for invoice in _get(invoices, "data", []):
+            parts = _get(stripe.InvoicePayment.list(invoice=invoice["id"], status="paid", limit=100), "data", [])
+            plain = plain and _paid_in_money(invoice, parts)
+            for part in parts:
                 intent = _get(_get(part, "payment", {}), "payment_intent")
-                if not intent:
-                    continue
-                for refund in _get(stripe.Refund.list(payment_intent=intent, limit=100), "data", []):
-                    if _get(refund, "currency") != _get(part, "currency"):
-                        logger.error(f"ALERT refund {refund['id']} is in another currency than its payment; not counted")
-                    elif _get(refund, "status") == "succeeded":
-                        refunded += _get(refund, "amount", 0)
-        return paid > 0 and refunded >= paid
+                if intent:
+                    paid[intent] = paid.get(intent, 0) + _get(part, "amount_paid", 0)
+                else:
+                    plain = False
+        back = {}
+        for intent in paid:
+            refunds = [
+                r for r in _get(stripe.Refund.list(payment_intent=intent, limit=100), "data", [])
+                if _get(r, "status") == "succeeded"
+            ]
+            back[intent] = sum(_get(r, "amount", 0) for r in refunds)
+            if {_get(r, "currency") for r in refunds} - {_get(sub, "currency", "usd")}:
+                plain = False
+        given_back = any(back.values())
+        full = given_back and all(back[intent] >= amount for intent, amount in paid.items())
+        if full and plain:
+            for intent, amount in paid.items():
+                whole = sum(_get(p, "amount_paid", 0) for p in self._parts_of(intent))
+                # Part of this payment was for something else, and we cannot
+                # tell which part the refund was for.
+                plain = plain and (whole <= amount or back[intent] >= whole)
+        return RefundState(full=full and plain, given_back=given_back, plain=plain)
 
-    async def _end_if_refunded(self, sub: Any) -> Any:
+    async def _end_if_refunded(self, sub: Any, told: bool = False) -> Any:
         """Cancel a live subscription whose current period was fully refunded
         (Doyle, 2026-12-25: a full refund ends access), so nobody is billed
-        again without having access. Returns it as it now stands."""
-        if not _is_live(sub) or not await asyncio.to_thread(self.period_refunded, sub):
+        again without having access. Returns it as it now stands.
+
+        Where credit makes it unclear, nothing changes and a person decides.
+        `told` is that a refund for this subscription was just reported.
+        """
+        if not _is_live(sub):
+            return sub
+        state = await asyncio.to_thread(self.period_refund, sub)
+        if not state.full:
+            if not state.plain and (told or state.given_back):
+                logger.error(
+                    f"ALERT refund on {sub['id']}: its current period was not simply paid by card (account credit, "
+                    "a plan switch, a shared payment or another currency), so we cannot tell whether all of it was "
+                    "given back. Nothing was changed. If it was, cancel the subscription in Stripe by hand."
+                )
             return sub
         sid = sub["id"]
         try:
@@ -309,13 +367,17 @@ class StripeService:
         logger.info(f"Canceled {sid}: its current period was fully refunded")
         return ended
 
+    def _parts_of(self, payment_intent: str) -> List[Any]:
+        """What one payment was used for: usually one invoice, sometimes more."""
+        return _get(stripe.InvoicePayment.list(
+            payment={"type": "payment_intent", "payment_intent": payment_intent},
+            status="paid", expand=["data.invoice"], limit=100,
+        ), "data", [])
+
     def subscriptions_paid_by(self, payment_intent: str) -> List[Any]:
-        """The invoices one payment went to, that belong to a subscription."""
-        parts = stripe.InvoicePayment.list(
-            payment={"type": "payment_intent", "payment_intent": payment_intent}, expand=["data.invoice"], limit=100
-        )
-        invoices = [_get(part, "invoice", {}) for part in _get(parts, "data", [])]
-        return [i for i in invoices if _invoice_subscription(i)]
+        """One invoice for each subscription this payment went to."""
+        invoices = [_get(part, "invoice", {}) for part in self._parts_of(payment_intent)]
+        return list({_invoice_subscription(i): i for i in invoices if _invoice_subscription(i)}.values())
 
     async def _handle_refund(self, db: AsyncSession, obj: Any) -> None:
         """A refund, ours or one Stripe issued, in whatever state it is now.
@@ -611,7 +673,7 @@ class StripeService:
             return row
 
         if refund:
-            stripe_sub = await self._end_if_refunded(stripe_sub)
+            stripe_sub = await self._end_if_refunded(stripe_sub, told=True)
             stripe_status = _get(stripe_sub, "status", "")
         subs = [stripe_sub]
         plan = plan_for_price(subscription_price_id(stripe_sub), self.settings)

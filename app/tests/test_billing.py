@@ -23,7 +23,7 @@ from sqlalchemy.pool import NullPool
 from app import billing_catalog as catalog
 from app.config import get_settings
 from app.db.database import Base, get_db
-from app.dependencies import get_current_user_with_db
+from app.dependencies import get_current_user, get_current_user_with_db
 from app.models.coupon import Coupon, CouponRedemption  # noqa: F401  (tables)
 from app.models.subscription import Subscription
 from app.models.user import User
@@ -268,20 +268,25 @@ class FakeStripe:
     def _list(data):
         return stripe.ListObject.construct_from({"object": "list", "data": data}, "sk_test_dummy")
 
-    def bill(self, sid, created, amount=1499, status="paid", total=None):
-        """An invoice of this subscription, and its payment when paid."""
+    def bill(self, sid, created, amount=1499, status="paid", total=None, balance=0, lines=None, intent=None):
+        """An invoice of this subscription, and its card payment when paid:
+        `amount` by card, `total` what it cost, the rest from credit."""
         n = len(self.invoices) + 1
+        intent = intent or f"pi_{n}"
+        total = amount if total is None else total
         sub = self.subs.get(sid, {})
         self.invoices[f"in_{n}"] = {
             "id": f"in_{n}", "customer": sub.get("customer", "cus_1"), "status": status, "created": created,
-            "total": amount if total is None else total, "paid_with": f"pi_{n}" if status == "paid" else None,
+            "total": total, "amount": amount, "starting_balance": balance, "ending_balance": 0,
+            "paid_with": intent if status == "paid" and amount else None,
+            "lines": {"object": "list", "has_more": False, "data": [{"amount": a} for a in (lines or [total])]},
             "parent": {"subscription_details": {"subscription": sid, "metadata": sub.get("metadata", {})}}}
-        return f"pi_{n}"
+        return intent
 
     def refund(self, intent, amount=None, status="succeeded"):
-        [invoice] = [i for i in self.invoices.values() if i["paid_with"] == intent]
+        whole = sum(i["amount"] for i in self.invoices.values() if i["paid_with"] == intent)
         r = {"id": f"re_{len(self.refunds) + 1}", "object": "refund", "payment_intent": intent, "currency": "usd",
-             "amount": invoice["total"] if amount is None else amount, "status": status}
+             "amount": whole if amount is None else amount, "status": status}
         self.refunds.append(r)
         return r
 
@@ -296,7 +301,7 @@ class FakeStripe:
     def invoicepayment_list(self, limit, invoice=None, payment=None, status=None, expand=()):
         found = [i for i in self.invoices.values() if i["paid_with"]
                  and (i["id"] == invoice if invoice else i["paid_with"] == payment["payment_intent"])]
-        return self._list([{"id": "inpay", "status": "paid", "amount_paid": i["total"], "currency": "usd",
+        return self._list([{"id": "inpay", "status": "paid", "amount_paid": i["amount"], "currency": "usd",
                             "payment": {"type": "payment_intent", "payment_intent": i["paid_with"]},
                             "invoice": i if "data.invoice" in expand else i["id"]} for i in found])
 
@@ -545,7 +550,12 @@ def test_nba_detail_needs_the_pro_product_once_pro_is_on_sale(world, settings, m
 
     async def detail(game_id):
         return {"game_id": game_id, "model_version": "v2"}  # model_version is premium only
+
+    async def latest():
+        return {"today": {"games": [{"game_id": "BOS@CLE_2027-01-08", "predictions": {"spread": -3.5}}]}}
     monkeypatch.setattr(predictions_router.prediction_service, "get_game_detail", detail)
+    monkeypatch.setattr(predictions_router.prediction_service, "get_latest_predictions", latest)
+    world.app.dependency_overrides[get_current_user] = lambda: {"sub": SUB, "email": "a@example.com"}
     world.app.include_router(predictions_router.router)
 
     def opens(**row):
@@ -553,7 +563,12 @@ def test_nba_detail_needs_the_pro_product_once_pro_is_on_sale(world, settings, m
         world.set_row(trial_ends_at=None, **row)
         r = world.client.get("/predictions/games/BOS@CLE_2027-01-08")
         assert r.status_code == 200
-        return "model_version" in r.json()
+        full = "model_version" in r.json()
+        # The whole prediction file goes with it, always.
+        whole = world.client.get("/predictions/latest")
+        assert whole.status_code == (200 if full else 403)
+        assert ("spread" in whole.text) is full
+        return full
     beta = dict(plan="premium", status="active", stripe_subscription_id=None, current_period_end=None)
     for plan in PRO_PLANS:
         monkeypatch.setattr(settings, catalog.PLANS[plan].price_setting, "")

@@ -34,11 +34,12 @@ Prices are Doyle's, ruled 2026-11-13. Founders pay half through FOUNDER50.
 | `bundle_monthly` | pro, tennis | month | $44.99 | $22.49 | `STRIPE_BUNDLE_MONTHLY_PRICE_ID` |
 | `bundle_annual` | pro, tennis | year | $399.99 | $199.99 | `STRIPE_BUNDLE_ANNUAL_PRICE_ID` |
 
-**Founder cents: the page and the charge must match (TEST check, required).** Every price ends in 99 cents, so half of it is always half a cent. The site shows the lower cent, as in the table.
+**Founder cents: the page and the charge match (checked).** Every price ends in 99 cents, so half of it is always half a cent. The site shows the lower cent, as in the table.
+- **Result:** on 2026-12-25 Claudia ran all six plans with FOUNDER50 in the Predictium sandbox (TEST mode). Stripe charged **$7.49, $59.99, $19.99, $174.99, $22.49 and $199.99**, exactly the founder column.
+- **Still to check:** the first renewal, with a [test clock](https://docs.stripe.com/billing/testing/test-clocks), and the same six again once Managed Payments is on.
 - **What Stripe documents:** a coupon's `percent_off` comes off the subtotal ([coupons](https://docs.stripe.com/billing/subscriptions/coupons)). Its docs do not say how a half cent is rounded.
 - **What others report:** Stripe works out the *discount* in whole cents and rounds a half up, so $59.99 gets $30.00 off and pays $29.99 (a developer's test-mode result, [not Stripe's word](https://github.com/BurrowSoft/moodbow-web/pull/412)). That gives exactly our founder column. It is a good sign, not proof.
-- **The check:** in TEST mode, open a founder checkout for each of the six plans and compare the amount on Stripe's page with the founder column. Then finish at least one monthly and one annual purchase, compare the paid invoices, and use a [test clock](https://docs.stripe.com/billing/testing/test-clocks) to compare the first renewal.
-- **If any is a cent higher,** change the site's founder prices to what Stripe charges. Six separate founder prices are the other way out, but they cost more: the portal cannot offer two prices with the same product and interval ([portal limits](https://docs.stripe.com/customer-management#limitations)), so founders would need their own products and their own portal configuration.
+- **If one ever comes out a cent higher,** change the site's founder prices to what Stripe charges. Six separate founder prices are the other way out, but they cost more: the portal cannot offer two prices with the same product and interval ([portal limits](https://docs.stripe.com/customer-management#limitations)), so founders would need their own products and their own portal configuration.
 
 `Plan.amount_cents` holds these amounts, and `app.launch_check` fails any configured price that charges a different amount, currency or interval.
 
@@ -120,7 +121,7 @@ All of these require the Cognito bearer token.
   - **A first payment that never succeeds opens nothing.** A subscription that is past due and was never paid for is stored as `expired`.
 - **`canceled` and `expired`** grant nothing. Stripe's `unpaid` (every retry failed) is stored as `expired` with its plan name kept. It opens nothing until it is paid.
 
-**The NBA game detail** (`has_premium_access`) is part of the beta until Pro is on sale. **From the moment any Pro or bundle plan has a price id, it needs the `pro` product.** The `premium` everyone got at sign-up stops opening it, for old accounts as well as new ones, and so does a `premium` coupon. Until then, someone who buys Tennis, or stops, keeps it, because everybody else still has it for free. A coupon trial past its `trial_ends_at` now reads as inactive, which is a bug fix.
+**The NBA game detail** (`has_premium_access`) is part of the beta until Pro is on sale. **From the moment any Pro or bundle plan has a price id, it needs the `pro` product.** The same goes for `GET /predictions/latest`, the whole NBA prediction file: 403 without `pro`. The `premium` everyone got at sign-up stops opening it, for old accounts as well as new ones, and so does a `premium` coupon. Until then, someone who buys Tennis, or stops, keeps it, because everybody else still has it for free. A coupon trial past its `trial_ends_at` now reads as inactive, which is a bug fix.
 
 ## Webhooks (`POST /webhooks/stripe`)
 
@@ -177,7 +178,8 @@ All of these require the Cognito bearer token.
 ## Refunds and disputes
 
 **A full refund ends access** (Doyle, 2026-12-25).
-- **Full** means everything paid for the current period came back, tax included, in one refund or several that add up. If they switched plans during the period, both payments count.
+- **Full** means everything paid for the current period came back, tax included, in one refund or several that add up.
+- **The API cancels only when that is beyond doubt.** If account credit had any part in the current period, it changes nothing and logs `ALERT refund on ...`, and a person decides. That covers an invoice partly or wholly paid from a balance, any credit or proration line (**so any plan or interval switch that has been invoiced**), a payment shared with an earlier period, and a refund in another currency. Example: someone pays $39.99 for a month, switches to annual on day 2 and pays $312.00, because the rest of the month was credited. Refunding the $312.00 is not refunding all they paid. To end such a subscription, cancel it in Stripe by hand.
 - A partial refund changes nothing. Neither does a refund for an earlier period.
 - **What happens:** the API cancels the subscription in Stripe at once, with no credit for unused time, so nobody is billed again without having access. The products close, and founder pricing ends as with any other cancellation.
 - **Refunding a duplicate** cancels only that one. The other subscription and founder pricing stay.
@@ -258,6 +260,7 @@ A founder's account was created before the cutoff, and no paid subscription of t
   - the two settings above.
 
   Run it at P12 and again at launch.
+- **Never put a Pro or bundle price id in production early, not even a TEST one.** A price id is what "on sale" means: the NBA game detail and `/predictions/latest` close for everyone without Pro at that moment, and startup then refuses the beta grant under `PAID_LAUNCH`.
 - **Before deploying, run these read-only production counts.** Deploying changes two things:
   - coupon trials past `trial_ends_at` lose premium;
   - `active` rows more than 72 hours past `current_period_end` go inactive.
@@ -272,7 +275,7 @@ A founder's account was created before the cutoff, and no paid subscription of t
 ## Opening with Tennis only
 
 A plan is on sale when its price id is set, and only then. For the Tennis launch:
-1. Set `STRIPE_TENNIS_MONTHLY_PRICE_ID` and `STRIPE_TENNIS_ANNUAL_PRICE_ID`. **Leave the four Pro and bundle ids empty:** those plans answer 503, "This plan is not on sale yet".
+1. Set `STRIPE_TENNIS_MONTHLY_PRICE_ID` and `STRIPE_TENNIS_ANNUAL_PRICE_ID`. **Leave the four Pro and bundle ids empty, with no TEST ids in them either:** those plans answer 503, "This plan is not on sale yet".
 2. **Offer only the two Tennis prices in the Customer Portal.** The portal switches plans inside Stripe, so our settings do not limit it. A switch to a price we have not configured is refused by the webhook with a 500, and that person's access goes stale.
 3. **Leave `BETA_AUTO_PREMIUM=true`.** Every other sport is still free. `PAID_LAUNCH=true` accepts this.
 4. Run `app.launch_check`.
