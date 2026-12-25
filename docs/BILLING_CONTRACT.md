@@ -138,6 +138,9 @@ This also changes the legacy `has_premium_access`. A coupon trial whose `trial_e
 **A slow Stripe.** Each call gives up after 10 seconds and is tried once more. At most 5 requests per server hold a database connection while they wait for Stripe (`app/services/billing_lock.py`), so the rest of the site keeps its connections. The others wait up to 10 seconds, then answer 503 or, for a webhook, 500.
 
 **Deleting an account** (`DELETE /me`) takes the same per-user lock as checkout, closes any open Checkout Session, then sets the subscriptions to end. A checkout that was waiting finds the account gone.
+- **Stripe does not know the customer** (or the subscription our row follows), and our row shows one that may still bill (active, trialing, past_due, or a paid plan still in its period): 503 with a sentence, an `ALERT`, and nothing is deleted. Otherwise a wrong key could remove the account and leave the subscription charging.
+- **Stripe does not know them and our row shows nothing live:** the deletion goes ahead with an `ALERT`, so nobody is trapped.
+- **Stripe shows the customer as deleted:** the deletion goes ahead.
 
 **A deleted account** that starts billing again, for example a checkout finished after the deletion, is canceled in Stripe at once. If Stripe will not cancel it, the route answers 503 and Stripe sends the event again.
 

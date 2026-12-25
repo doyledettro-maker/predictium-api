@@ -207,6 +207,14 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(stripe.Subscription, "cancel", _cancel)
     monkeypatch.setattr(stripe.Subscription, "retrieve", _retrieve)
 
+    deleted_customers, unknown_customers = set(), set()  # Stripe says "deleted" / "no such customer"
+
+    def _customer(cid, **kw):
+        if cid in unknown_customers:
+            raise stripe.InvalidRequestError("No such customer", "id", code="resource_missing")
+        return stripe.Customer.construct_from({"id": cid, "deleted": cid in deleted_customers or None}, "sk_test_dummy")
+    monkeypatch.setattr(stripe.Customer, "retrieve", _customer)
+
     open_sessions = {}  # checkout session id -> customer
 
     def _expire(sid, **kw):
@@ -253,7 +261,8 @@ def env(monkeypatch, tmp_path):
         return asyncio.run(go())
 
     ctx = type("Env", (), dict(
-        client=TestClient(app), calls=calls, stripe_subs=stripe_subs, open_sessions=open_sessions, cognito_users=cognito_users,
+        client=TestClient(app), calls=calls, stripe_subs=stripe_subs, open_sessions=open_sessions,
+        deleted_customers=deleted_customers, unknown_customers=unknown_customers, cognito_users=cognito_users,
         cognito=_FakeCognito, rc_status=rc_status, run=staticmethod(run), engine=engine,
     ))
     yield ctx
@@ -524,12 +533,79 @@ def test_delete_me_for_a_user_with_no_row(env):
 def test_customer_already_deleted_in_stripe_does_not_block_deletion(env, monkeypatch):
     uid = _seed_paying_user(env)
     env.stripe_subs.clear()
+    env.deleted_customers.add("cus_1")  # reads back with deleted: true
+    _stripe_lists_nobody(monkeypatch)
+    assert env.client.delete("/me", headers=auth()).status_code == 202
+    assert _counts(env, "sub-a", uid) == GONE
 
+
+def _stripe_lists_nobody(monkeypatch):
     def missing(**kw):
         raise stripe.InvalidRequestError("No such customer", "customer", code="resource_missing")
     monkeypatch.setattr(stripe.Subscription, "list", missing)
+
+
+def _set_row(env, uid, **values):
+    async def go(db):
+        await db.execute(update(Subscription).where(Subscription.user_id == uid).values(**values))
+        await db.commit()
+    env.run(go)
+
+
+SOON = datetime.now(timezone.utc) + timedelta(days=20)
+PAST = datetime.now(timezone.utc) - timedelta(days=1)
+
+
+@pytest.mark.parametrize("row", [
+    {"status": "active", "plan": "pro_monthly"},
+    {"status": "past_due", "plan": "pro_monthly"},
+    {"status": "trialing", "plan": "pro_monthly"},
+    {"status": "expired", "plan": "pro_annual", "current_period_end": SOON},  # unpaid at Stripe
+    {"status": "active", "plan": "tennis_annual", "current_period_end": SOON, "stripe_subscription_id": None},
+])
+def test_unknown_customer_with_a_live_subscription_deletes_nothing(env, monkeypatch, caplog, row):
+    """Stripe says "no such customer" to a key for the wrong mode or account.
+    Deleting now could leave a subscription charging a person who is gone."""
+    uid = _seed_paying_user(env)
+    _set_row(env, uid, **row)
+    real_list, subs = stripe.Subscription.list, dict(env.stripe_subs)
+    env.stripe_subs.clear()
+    env.unknown_customers.add("cus_1")
+    _stripe_lists_nobody(monkeypatch)
+    r = env.client.delete("/me", headers=auth())
+    assert r.status_code == 503 and r.json()["step"] == "billing"
+    assert "nothing was deleted" in r.json()["detail"] and "contact us" in r.json()["detail"]
+    assert _counts(env, "sub-a", uid) == KEPT and env.calls["cognito"] == env.calls["modify"] == []
+    assert "ALERT account deletion refused" in caplog.text
+    # With the right key back it works, and the subscription is set to end.
+    env.unknown_customers.clear()
+    env.stripe_subs.update(subs)
+    monkeypatch.setattr(stripe.Subscription, "list", real_list)
+    assert env.client.delete("/me", headers=auth()).status_code == 202
+    assert [sid for sid, _ in env.calls["modify"]] == ["sub_active_1"] and _counts(env, "sub-a", uid) == GONE
+
+
+@pytest.mark.parametrize("row", [
+    {"status": "canceled", "plan": "free", "current_period_end": SOON},
+    {"status": "expired", "plan": "pro_monthly", "current_period_end": PAST},
+    {"status": "active", "plan": "premium", "stripe_subscription_id": None},  # only ever opened a checkout
+])
+def test_unknown_customer_with_nothing_live_does_not_trap_anyone(env, monkeypatch, caplog, row):
+    uid = _seed_paying_user(env)
+    _set_row(env, uid, **row)
+    env.stripe_subs.clear()
+    env.unknown_customers.add("cus_1")
+    _stripe_lists_nobody(monkeypatch)
     assert env.client.delete("/me", headers=auth()).status_code == 202
     assert _counts(env, "sub-a", uid) == GONE
+    assert "ALERT account deletion goes ahead" in caplog.text
+
+
+def test_a_live_subscription_stripe_does_not_know_deletes_nothing(env):
+    uid = _seed_paying_user(env)
+    del env.stripe_subs["sub_active_1"]  # the customer is there, the subscription is not
+    assert env.client.delete("/me", headers=auth()).status_code == 503
+    assert _counts(env, "sub-a", uid) == KEPT
 
 
 def test_stripe_already_cancelling_is_not_modified(env):

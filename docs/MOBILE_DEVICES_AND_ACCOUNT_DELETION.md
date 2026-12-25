@@ -31,7 +31,10 @@ returns 503 with that step's name, and nothing a retry needs has been lost.
 1. `billing`: any open Checkout Session is closed, then every billable
    Stripe subscription on the customer is set to `cancel_at_period_end`.
    This step comes first because the Stripe ids live on the subscription
-   row. Steps 1 to 3 hold the per-user checkout lock.
+   row. Steps 1 to 3 hold the per-user checkout lock. If Stripe does not
+   know the customer while our row shows a subscription that may still
+   bill, the step fails with its own `detail` sentence and nothing is
+   deleted (docs/BILLING_CONTRACT.md).
 2. `store_entitlements`: RevenueCat `DELETE /v1/subscribers/{sub}`. A 404
    counts as done. If `REVENUECAT_SECRET_KEY` is unset, the step is skipped
    with a warning.
