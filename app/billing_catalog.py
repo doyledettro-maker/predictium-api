@@ -13,7 +13,7 @@ here, so a row written by the old code still reads correctly.
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Dict, FrozenSet, Optional
+from typing import Dict, FrozenSet, List, Optional
 
 from app.config import Settings
 
@@ -69,6 +69,19 @@ def plan_products(plan: Optional[str]) -> FrozenSet[str]:
     if plan in PLANS:
         return PLANS[plan].products
     return LEGACY_PLAN_PRODUCTS.get(plan, frozenset())
+
+
+def combined_plan(plan: str, others: List[Optional[str]]) -> str:
+    """The plan that opens everything `plan` and `others` open together.
+
+    That is `plan` itself unless somebody pays for two products separately;
+    then it is the plan on sale with exactly that set, at `plan`'s interval.
+    """
+    products = plan_products(plan).union(*(plan_products(o) for o in others))
+    if products == plan_products(plan):
+        return plan
+    interval = PLANS[plan].interval if plan in PLANS else "month"
+    return next((p.id for p in PLANS.values() if p.products == products and p.interval == interval), plan)
 
 
 def price_id_for(plan_id: str, settings: Settings) -> str:

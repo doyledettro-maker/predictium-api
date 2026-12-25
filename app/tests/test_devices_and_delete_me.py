@@ -165,7 +165,7 @@ def env(monkeypatch, tmp_path):
 
     # Stripe: test-mode key only, every call a mock.
     monkeypatch.setattr(stripe, "api_key", "sk_test_dummy")
-    calls = {"list": [], "modify": [], "retrieve": [], "cancel": [], "cognito": [], "revenuecat": []}
+    calls = {"list": [], "modify": [], "retrieve": [], "cancel": [], "expire": [], "cognito": [], "revenuecat": []}
     stripe_subs = {}  # plain dicts here; every fake returns a real Stripe object
 
     def _obj(d):
@@ -207,6 +207,17 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(stripe.Subscription, "cancel", _cancel)
     monkeypatch.setattr(stripe.Subscription, "retrieve", _retrieve)
 
+    open_sessions = {}  # checkout session id -> customer
+
+    def _expire(sid, **kw):
+        assert stripe.api_key.startswith("sk_test_")
+        calls["expire"].append(sid)
+        del open_sessions[sid]
+
+    monkeypatch.setattr(stripe.checkout.Session, "list", lambda **kw: _Page(
+        [{"id": s} for s, c in open_sessions.items() if c == kw["customer"]]))
+    monkeypatch.setattr(stripe.checkout.Session, "expire", _expire)
+
     # Cognito: a fake client; the session's real AWS credentials are never used.
     cognito_users = set()
 
@@ -242,7 +253,7 @@ def env(monkeypatch, tmp_path):
         return asyncio.run(go())
 
     ctx = type("Env", (), dict(
-        client=TestClient(app), calls=calls, stripe_subs=stripe_subs, cognito_users=cognito_users,
+        client=TestClient(app), calls=calls, stripe_subs=stripe_subs, open_sessions=open_sessions, cognito_users=cognito_users,
         cognito=_FakeCognito, rc_status=rc_status, run=staticmethod(run), engine=engine,
     ))
     yield ctx
@@ -486,6 +497,13 @@ def test_delete_me_removes_everything_and_cancels_stripe(env, monkeypatch):
     assert [a.sub_hash for a in audit] == [hash_sub("sub-a")]  # hash only, never the sub
     other = _user(env, "sub-b")
     assert _counts(env, "sub-b", other.id)["devices"] == 2
+
+
+def test_delete_me_closes_an_open_checkout(env):
+    _seed_paying_user(env)
+    env.open_sessions.update(cs_open="cus_1", cs_other="cus_someone_else")
+    assert env.client.delete("/me", headers=auth()).status_code == 202
+    assert env.calls["expire"] == ["cs_open"] and env.open_sessions == {"cs_other": "cus_someone_else"}
 
 
 def test_delete_me_is_idempotent(env):

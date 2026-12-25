@@ -4,14 +4,18 @@ Contract: predictium-app docs/API_PROPOSAL.md section 5. The steps run in an
 order chosen so that any failure stops the run with nothing lost that a
 retry would need, and every step is safe to repeat:
 
-1. billing: cancel the Stripe subscriptions at period end. This runs first
-   because it needs the Stripe ids held on the subscription row.
+1. billing: close any open Checkout Session, then cancel the Stripe
+   subscriptions at period end. This runs first because it needs the Stripe
+   ids held on the subscription row.
 2. store_entitlements: delete the RevenueCat subscriber keyed on the sub.
 3. data: in one transaction, delete the push devices, analytics rows keyed
    by the sub, coupon redemptions, the subscription and user rows, and write
    the audit row (sub hash and timestamp only).
 4. identity: Cognito AdminDeleteUser. This runs last, so until every other
    step has worked the person can still sign in and try again.
+
+Steps 1 to 3 hold the user's checkout lock, so a checkout in another tab is
+either finished (and closed here) or finds the account gone.
 
 A step that fails raises DeletionStepFailed and the later steps do not run.
 """
@@ -36,7 +40,9 @@ from app.models.page_view import PageView
 from app.models.push_device import PushDevice
 from app.models.subscription import Subscription
 from app.models.user import User
+from app.services.billing_lock import BillingBusy, checkout_lock
 from app.services.stripe_fields import field
+from app.services.stripe_sessions import expire_open_checkouts
 
 logger = logging.getLogger(__name__)
 
@@ -59,9 +65,12 @@ class DeletionStepFailed(Exception):
 
 
 def _cancel_stripe_sync(customer_id: Optional[str], subscription_id: Optional[str]) -> int:
-    """Sets cancel_at_period_end on every billable subscription. Returns how many changed."""
+    """Closes open checkouts, then sets cancel_at_period_end on every billable
+    subscription. Returns how many changed."""
     subs: Dict[str, Any] = {}
     if customer_id:
+        # First, so one paid at the last moment is in the list below.
+        expire_open_checkouts(customer_id)
         try:
             page = stripe.Subscription.list(customer=customer_id, status="all", limit=100)
             for item in page.auto_paging_iter():
@@ -234,14 +243,27 @@ async def delete_account(db: AsyncSession, claims: Dict[str, Any]) -> List[str]:
     sub = claims["sub"]
     result = await db.execute(select(User).where(User.cognito_id == sub))
     user = result.scalar_one_or_none()
-    subscription = None
-    if user is not None:
-        r = await db.execute(select(Subscription).where(Subscription.user_id == user.id))
-        subscription = r.scalar_one_or_none()
-
-    await cancel_stripe(subscription)
-    await delete_revenuecat_subscriber(sub)
-    await delete_rows(db, sub, user, subscription.stripe_customer_id if subscription else None)
+    if user is None:
+        await delete_revenuecat_subscriber(sub)
+        await delete_rows(db, sub, None)
+    else:
+        await db.close()  # only read so far: give the connection back while we wait
+        try:
+            async with checkout_lock(db, user.id):
+                # Read under the lock: a checkout may just have saved the customer.
+                r = await db.execute(
+                    select(Subscription)
+                    .where(Subscription.user_id == user.id)
+                    .execution_options(populate_existing=True)
+                )
+                subscription = r.scalar_one_or_none()
+                await db.close()
+                await cancel_stripe(subscription)
+                await delete_revenuecat_subscriber(sub)
+                await delete_rows(db, sub, user, subscription.stripe_customer_id if subscription else None)
+        except BillingBusy as e:
+            logger.warning("Account deletion: billing is busy (%s)", e)
+            raise DeletionStepFailed("billing")
     await delete_cognito_user(cognito_username(claims))
     logger.info("Account deletion finished for sub hash %s", hash_sub(sub)[:12])
     return ["billing", "store_entitlements", "data", "identity"]

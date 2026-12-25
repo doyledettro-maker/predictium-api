@@ -28,9 +28,10 @@ A daily task in the API process deletes devices not seen for 30 days.
 Each step can be repeated safely. If a step fails, the run stops there and
 returns 503 with that step's name, and nothing a retry needs has been lost.
 
-1. `billing`: every billable Stripe subscription on the customer is set to
-   `cancel_at_period_end`. This step comes first because the Stripe ids live
-   on the subscription row.
+1. `billing`: any open Checkout Session is closed, then every billable
+   Stripe subscription on the customer is set to `cancel_at_period_end`.
+   This step comes first because the Stripe ids live on the subscription
+   row. Steps 1 to 3 hold the per-user checkout lock.
 2. `store_entitlements`: RevenueCat `DELETE /v1/subscribers/{sub}`. A 404
    counts as done. If `REVENUECAT_SECRET_KEY` is unset, the step is skipped
    with a warning.

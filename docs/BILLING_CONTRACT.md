@@ -55,6 +55,7 @@ All of these require the Cognito bearer token.
     - 400: unknown plan.
     - 409: Stripe holds a **live subscription** for this user (active, trialing, past_due or unpaid). Send them to the portal. The answer comes from Stripe, not from our row, and the row has just been brought up to date, so **read `/billing/entitlements` again after a 409**: someone whose payment we had missed now has what they bought.
     - 503: the plan's price isn't configured, **or** Stripe is not answering, another checkout of theirs is still being opened, or we cannot tell right now whether founder pricing applies. `detail` holds a sentence that can be shown as it is. Nothing was charged, so the person can try again.
+    - 401: not signed in, or the account was deleted while this was running.
     - 422: a request without `plan` (the old `{priceId, mode}` shape).
   - **What the session is built with:**
     - success URL `{FRONTEND_URL}/billing?success=true&session_id={CHECKOUT_SESSION_ID}`, cancel URL `{FRONTEND_URL}/billing?canceled=true`;
@@ -125,15 +126,20 @@ This also changes the legacy `has_premium_access`. A coupon trial whose `trial_e
 
 **One row, many subscriptions.** A user can end up with more than one (an old one that ended, or a duplicate). When an event is not simply "the subscription this row follows is fine", the handler looks at all of the customer's subscriptions:
 - One that is live and in good standing always wins, so neither a late `deleted` for an old one nor a duplicate whose card fails can lock out someone who pays.
-- Between two good ones, the one that opens more products wins, whichever event came last.
+- Between two good ones, the row follows the one that opens more products, whichever event came last.
+- **Pro and Tennis bought as two subscriptions open both.** The row can hold one plan, so `plan` then reads `bundle_monthly` or `bundle_annual`, and the period end is the earlier of the two. When one ends or its card fails, the other stays. Checkout never sells a second subscription, so this only happens when one is made by hand in Stripe.
 - One that never started (an abandoned or declined first payment) changes nothing.
 - Two or more live ones log an `ALERT`. Cancel or refund the extra by hand.
 
 **Events that never arrive.** Checkout reads the truth from Stripe first. A lost `deleted` no longer refuses someone a checkout for good, and a lost `completed` is repaired when they press Subscribe again. Someone who has paid and does not press it stays without access until any later event for that subscription arrives, so watch for failed deliveries in the Stripe Dashboard.
 
+**An id Stripe does not know proves nothing.** A valid key for the wrong mode or the wrong account answers "no such customer" for every id we hold. So when Stripe does not know a customer we stored, or a subscription our row says is live, checkout answers 503, logs an `ALERT` and changes nothing. A customer deleted in Stripe is different: Stripe still shows it, marked deleted, and only then does the user get a new one. The end of founder pricing is only ever recorded from a subscription Stripe shows as canceled and once paid. An event from the other mode is refused with a 500 and an `ALERT`.
+
 **A slow Stripe.** Each call gives up after 10 seconds and is tried once more. At most 5 requests per server hold a database connection while they wait for Stripe (`app/services/billing_lock.py`), so the rest of the site keeps its connections. The others wait up to 10 seconds, then answer 503 or, for a webhook, 500.
 
-**A deleted account** (`DELETE /me`) that starts billing again, for example a checkout finished after the deletion, is canceled in Stripe at once. If Stripe will not cancel it, the route answers 503 and Stripe sends the event again.
+**Deleting an account** (`DELETE /me`) takes the same per-user lock as checkout, closes any open Checkout Session, then sets the subscriptions to end. A checkout that was waiting finds the account gone.
+
+**A deleted account** that starts billing again, for example a checkout finished after the deletion, is canceled in Stripe at once. If Stripe will not cancel it, the route answers 503 and Stripe sends the event again.
 
 **An event that matches no row** is acknowledged with a 200 and an `ALERT` log line. Retrying can never fix it.
 
@@ -189,12 +195,12 @@ A founder's account was created before the cutoff, and no paid subscription of t
 - It is worked out from Stripe's list of the customer's subscriptions, so late, repeated and out-of-order events give the same answer.
 - Checkout asks Stripe as well, so a missing `deleted` event cannot sell a second half-price subscription.
 - `unpaid` in Stripe does not end it, because that subscription can still be paid. So **Stripe must be set to cancel** after the last retry (see the settings below).
-- If a Stripe customer is deleted, their next checkout makes a new one, and the end of the old subscription still counts.
+- If a Stripe customer is deleted in Stripe, their next checkout makes a new one, and the end of the old subscription still counts.
 - **Making an exception for someone:** clearing the column is not enough, because checkout reads Stripe's record again. Add FOUNDER50 to their new subscription by hand in the Stripe Dashboard.
 
 ## Launch gate
 
-- **`PAID_LAUNCH=true`** makes startup refuse to run unless `STRIPE_FOUNDER_COUPON_ID` is set and `BETA_AUTO_PREMIUM=false`. Without the coupon every founder's checkout is refused, and without the second new users still get the beta grant.
+- **`PAID_LAUNCH=true`** makes startup refuse to run unless `STRIPE_FOUNDER_COUPON_ID` is set and `BETA_AUTO_PREMIUM=false`. Without the coupon every founder's checkout is refused, and without the second new users still get the beta grant. With `APP_ENV=production` it also needs a live Stripe key.
 - **`python -m app.launch_check`** prints PASS/FAIL lines, ids only, and exits non-zero on any failure. It checks:
   - every catalog price exists, is active and is in the key's mode;
   - FOUNDER50 is 50% off with duration forever, has no redemption limit, end date or product limit, and has **no active customer-facing promotion code**;
@@ -259,6 +265,13 @@ It works on the website's original schema and on that schema after 011, keeps ev
 SELECT plan, count(*) FROM subscriptions GROUP BY 1;
 SELECT plan, count(*) FROM coupons GROUP BY 1;
 ```
+
+**Before switching to live mode, clear the test ids.** TEST-mode customer and subscription ids mean nothing to a live key, and everyone who has one gets a 503 at checkout. Count them first, read-only:
+```sql
+SELECT count(*) FROM subscriptions WHERE stripe_customer_id IS NOT NULL OR stripe_subscription_id IS NOT NULL;
+SELECT count(*) FROM users WHERE paid_subscription_ended_at IS NOT NULL;
+```
+Both should be 0 in production if the TEST run used its own database. If not, stop and look at each row: only ids confirmed to be from TEST mode may be cleared (both id columns, the plan and status that came with them, and a `paid_subscription_ended_at` that a TEST subscription wrote). Never clear a live one.
 
 **Order:**
 1. Doyle's word.

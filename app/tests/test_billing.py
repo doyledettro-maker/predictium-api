@@ -211,7 +211,9 @@ class FakeStripe:
     def __init__(self, monkeypatch, calls):
         self.calls, self.slow, self.lock = calls, 0.0, threading.Lock()
         self.subs, self.paid = {}, set()  # subscriptions by id; ids with a paid invoice
-        self.sessions, self.deleted, self.keys, self.customers = {}, set(), {}, 0
+        self.sessions, self.keys, self.customers = {}, {}, 0
+        self.deleted = set()  # customers that read back as deleted
+        self.unknown = set()  # ids this key has never heard of: wrong mode or account
         for target, name in (
             (stripe.Subscription, "list"), (stripe.Subscription, "retrieve"), (stripe.Invoice, "list"),
             (stripe.Customer, "create"), (stripe.Customer, "retrieve"),
@@ -248,12 +250,12 @@ class FakeStripe:
 
     def subscription_list(self, customer, status, limit):
         assert status == "all"
-        if customer in self.deleted:
+        if customer in self.deleted | self.unknown:
             raise missing("customer")
         return self._page([_obj(d) for d in self.subs.values() if d["customer"] == customer])
 
     def subscription_retrieve(self, sid):
-        if sid not in self.subs:
+        if sid not in self.subs or self.subs[sid]["customer"] in self.unknown:
             raise missing("subscription")
         return _obj(self.subs[sid])
 
@@ -270,6 +272,8 @@ class FakeStripe:
         return stripe.Customer.construct_from({"id": self.keys[idempotency_key]}, "sk_test_dummy")
 
     def customer_retrieve(self, cid):
+        if cid in self.unknown:
+            raise missing("customer")
         return stripe.Customer.construct_from({"id": cid, "deleted": cid in self.deleted or None}, "sk_test_dummy")
 
     def session_create(self, **params):
@@ -282,6 +286,8 @@ class FakeStripe:
         return SimpleNamespace(id=sid, url=f"https://checkout.stripe.com/c/pay/{sid}")
 
     def session_list(self, customer, status, limit):
+        if customer in self.unknown:
+            raise missing("customer")
         return self._page([stripe.checkout.Session.construct_from(dict(s), "sk_test_dummy")
                            for s in self.sessions.values() if s["customer"] == customer and s["status"] == status])
 

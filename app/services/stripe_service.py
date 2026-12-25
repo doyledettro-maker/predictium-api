@@ -30,12 +30,13 @@ import stripe
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.billing_catalog import plan_for_price, plan_products
+from app.billing_catalog import combined_plan, plan_for_price, plan_products
 from app.config import get_settings
 from app.models.subscription import Subscription
 from app.models.user import User
 from app.services import account_deletion
 from app.services.stripe_fields import field, period_end
+from app.services.stripe_sessions import expire_open_checkouts, is_missing
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,12 @@ GOOD_STRIPE_STATUSES = ("trialing", "active")
 STRIPE_TIMEOUT_SECONDS = 10
 
 
+class StripeRecordMissing(Exception):
+    """Stripe does not know an id we stored. Most likely our key belongs to
+    the other mode or another account, so nothing may be concluded from it:
+    not that a subscription ended, and not that a customer may buy again."""
+
+
 class CustomerState(NamedTuple):
     """What Stripe says about one of our users."""
 
@@ -84,11 +91,6 @@ def subscription_price_id(stripe_sub: Any) -> Optional[str]:
     if not items:
         return None
     return _get(_get(items[0], "price", {}), "id")
-
-
-def is_missing(e: stripe.StripeError) -> bool:
-    """Stripe has no such object (deleted there, or never in this mode)."""
-    return isinstance(e, stripe.InvalidRequestError) and getattr(e, "code", None) == "resource_missing"
 
 
 def _is_live(stripe_sub: Any) -> bool:
@@ -201,12 +203,12 @@ class StripeService:
             raise
 
     def customer_exists(self, customer_id: str) -> bool:
-        """A deleted customer still reads back, marked deleted."""
+        """False only when Stripe says the customer was deleted."""
         try:
             return not _get(stripe.Customer.retrieve(customer_id), "deleted", False)
         except stripe.InvalidRequestError as e:
             if is_missing(e):
-                return False
+                raise StripeRecordMissing(f"customer {customer_id}") from e
             raise
 
     def was_paid_for(self, subscription_id: str) -> bool:
@@ -249,14 +251,12 @@ class StripeService:
         if not any(_get(s, "status") == "canceled" for s in subs):
             return
         lapsed = await asyncio.to_thread(self.lapsed_at, subs)
-        if lapsed is not None:
-            await self._mark_ended(db, user_id, lapsed)
-
-    async def _mark_ended(self, db: AsyncSession, user_id: uuid.UUID, when: datetime) -> None:
+        if lapsed is None:
+            return
         done = await db.execute(
             update(User)
             .where(User.id == user_id, User.paid_subscription_ended_at.is_(None))
-            .values(paid_subscription_ended_at=when)
+            .values(paid_subscription_ended_at=lapsed)
             .execution_options(synchronize_session=False)
         )
         if done.rowcount:
@@ -269,6 +269,10 @@ class StripeService:
         them a checkout for good) and a lost `completed` (which would leave a
         payer with nothing), and records the end of a paid subscription that
         no event told us about.
+
+        Everything it writes comes from an object Stripe showed us. When
+        Stripe does not know an id we hold, it raises StripeRecordMissing and
+        changes nothing.
         """
         row = await self._locked_row(db, Subscription.user_id, user_id)
         if row is None or not (row.stripe_customer_id or row.stripe_subscription_id):
@@ -291,11 +295,7 @@ class StripeService:
                 if not is_missing(e):
                     raise
                 if row.has_live_stripe_subscription:
-                    # We saw it running and Stripe has no trace of it, so it
-                    # is over. Founder pricing ends with it.
-                    logger.error(f"ALERT Stripe has no record of {followed}, which our row said was live")
-                    row.plan, row.status = "free", "canceled"
-                    await self._mark_ended(db, user_id, datetime.now(timezone.utc))
+                    raise StripeRecordMissing(f"subscription {followed}") from e
 
         await self.record_lapse(db, user_id, subs)
         try:
@@ -307,26 +307,7 @@ class StripeService:
         return CustomerState(any(_is_live(s) for s in subs), customer_id)
 
     def expire_open_checkouts(self, customer_id: str) -> int:
-        """Close every Checkout Session the customer could still pay, so only
-        the next one can complete. Returns how many were open."""
-        try:
-            open_sessions = list(
-                stripe.checkout.Session.list(customer=customer_id, status="open", limit=100).auto_paging_iter()
-            )
-        except stripe.InvalidRequestError as e:
-            if is_missing(e):
-                return 0
-            raise
-        for s in open_sessions:
-            try:
-                stripe.checkout.Session.expire(s["id"])
-            except stripe.InvalidRequestError:
-                # Paid or expired since we listed it: Stripe refuses, and that
-                # is fine. The sync that follows sees the subscription. One
-                # that is somehow still open could be paid, so stop there.
-                if _get(stripe.checkout.Session.retrieve(s["id"]), "status") == "open":
-                    raise
-        return len(open_sessions)
+        return expire_open_checkouts(customer_id)
 
     async def create_checkout_session(self, **kwargs: Any) -> str:
         """Create a Checkout Session and return its URL."""
@@ -430,7 +411,12 @@ class StripeService:
             return row
 
         subs = [stripe_sub]
-        if stripe_status not in GOOD_STRIPE_STATUSES or (row.has_live_stripe_subscription and not own):
+        settled = (
+            stripe_status in GOOD_STRIPE_STATUSES
+            and (own or not row.has_live_stripe_subscription)
+            and plan_for_price(subscription_price_id(stripe_sub), self.settings) == row.plan
+        )
+        if not settled:
             # This event alone does not say what the user is entitled to: they
             # may have another subscription that is fine. Look at all of them.
             for cid in {c for c in (customer_id, row.stripe_customer_id) if c}:
@@ -454,6 +440,9 @@ class StripeService:
         nothing live, only the subscription the row already follows may change
         it: one that never started (an abandoned or declined first payment)
         changes nothing.
+
+        Someone paying for Pro and for Tennis separately holds both: the row
+        then names the bundle, which opens the same products.
         """
 
         def standing(sub: Any) -> tuple:
@@ -484,19 +473,28 @@ class StripeService:
                 # A price we do not know is a configuration error, never a
                 # silent downgrade: raise so Stripe retries while it is fixed.
                 raise WebhookNotApplied(f"unknown price id {price_id} on {sub['id']}")
-            row.plan = plan
+            paying = [s for s in live if standing(s)[:2] == (True, True)] or [sub]
+            row.plan = combined_plan(plan, [plan_for_price(subscription_price_id(s), self.settings) for s in paying])
+            ends = [end for end in map(period_end, paying if row.plan != plan else [sub]) if end]
+            row.current_period_end = min(ends, default=None)
+            # Only from a live one: an ended one may name a customer since
+            # deleted in Stripe, and we would go back to it.
+            row.stripe_customer_id = _get(sub, "customer") or row.stripe_customer_id
         else:
             row.plan = "free"
+            row.current_period_end = period_end(sub)
         row.status = STATUS_MAP.get(_get(sub, "status", ""), "expired")
         row.stripe_subscription_id = sub["id"]
-        row.stripe_customer_id = _get(sub, "customer") or row.stripe_customer_id
-        row.current_period_end = period_end(sub)
         row.trial_ends_at = _ts(_get(sub, "trial_end"))
 
     async def handle_event(self, event: Dict[str, Any], db: AsyncSession) -> bool:
         """Apply one webhook event. Returns False for an event type we do not
         handle; raises WebhookNotApplied (or a Stripe error) on failure."""
         event_type = _get(event, "type")
+        live_event, live_key = _get(event, "livemode"), self.settings.stripe_live_key
+        if live_event is not None and live_event != live_key:
+            logger.error(f"ALERT Stripe mode mix-up: event live={live_event}, API key live={live_key}")
+            raise WebhookNotApplied("the event and the API key are from different Stripe modes")
         obj = _get(_get(event, "data", {}), "object", {})
         customer_id = _get(obj, "customer")
         user_id = _get(_get(obj, "metadata", {}), "user_id")

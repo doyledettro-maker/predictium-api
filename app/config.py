@@ -103,6 +103,7 @@ class Settings(BaseSettings):
                 for name, ok in (
                     ("STRIPE_FOUNDER_COUPON_ID", bool(self.stripe_founder_coupon_id)),
                     ("BETA_AUTO_PREMIUM=false", not self.beta_auto_premium),
+                    ("a live Stripe key when APP_ENV=production", self.stripe_live_key or not self.is_production),
                 )
                 if not ok
             ]
@@ -195,6 +196,11 @@ class Settings(BaseSettings):
             f"{why} (APP_ENV={self.app_env}); CORS allows only {self.cors_origins}, so browser "
             "calls from the site will fail. Set ALLOWED_ORIGINS=https://www.predictium.ai,https://predictium.ai."
         )
+
+    @property
+    def stripe_live_key(self) -> bool:
+        """Whether the Stripe key works on real money (sk_live_ or rk_live_)."""
+        return "_live_" in self.stripe_secret_key[:8]
 
     @property
     def is_production(self) -> bool:

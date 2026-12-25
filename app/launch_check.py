@@ -34,7 +34,7 @@ def cognito_lookup_works() -> bool:
 def checks():
     s = get_settings()
     stripe.api_key = s.stripe_secret_key
-    mode = "live" if s.stripe_secret_key.startswith("sk_live_") else "test"
+    mode = "live" if s.stripe_live_key else "test"
     yield True, f"Stripe key mode: {mode}"
 
     for plan in PLANS:

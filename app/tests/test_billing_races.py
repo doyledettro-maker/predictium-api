@@ -10,12 +10,13 @@ import asyncio
 import os
 import time
 import uuid
+from datetime import datetime, timezone
 
 import httpx
 import pytest
 import stripe
-from fastapi import Depends, FastAPI, Header
-from sqlalchemy import func, select
+from fastapi import Depends, FastAPI, Header, HTTPException
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from test_billing import (  # noqa: F401  (settings and world are fixtures)
@@ -30,7 +31,7 @@ from app.models.coupon import Coupon
 from app.models.subscription import Subscription
 from app.models.user import User
 from app.routers import billing as billing_router
-from app.services import billing_lock
+from app.services import account_deletion, billing_lock
 from app.services.stripe_service import stripe_service
 
 PG_URL = os.environ.get("TEST_PG_URL")
@@ -314,6 +315,75 @@ def test_a_coupon_does_not_wait_forever_for_the_row(pg):
     assert r.status_code == 503 and "try again" in r.json()["detail"] and uses == 0
 
 
+@on_postgres
+def test_a_coupon_row_held_by_someone_else_is_a_503_too(pg):
+    async def go():
+        async with pg.maker() as db:
+            db.add(Coupon(code="BETA7", plan="premium", trial_days=7, current_uses=0, is_active=True))
+            await db.commit()
+        async with pg.maker() as holder:
+            await holder.execute(select(Coupon).with_for_update())
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=pg.app), base_url="http://t") as client:
+                r = await client.post("/billing/redeem-coupon", json={"code": "BETA7"}, timeout=20)
+            await holder.rollback()
+        return r
+    r = pg.run(go())
+    assert r.status_code == 503 and "try again" in r.json()["detail"]
+    assert pg.row().plan == "premium" and pg.row().status == "active"  # nothing half-applied
+
+
+# --- deleting the account while a checkout is open ----------------------------
+
+
+@on_postgres
+@pytest.mark.parametrize("order", ["checkout first", "delete first", "together"])
+def test_deleting_the_account_during_a_first_checkout_leaves_nothing_to_pay(pg, monkeypatch, order):
+    async def nothing(*a, **kw):
+        pass
+    monkeypatch.setattr(account_deletion, "delete_revenuecat_subscriber", nothing)
+    monkeypatch.setattr(account_deletion, "delete_cognito_user", nothing)
+    pg.stripe.slow = 0.05
+
+    async def go():
+        async def checkout():
+            async with pg.maker() as db:
+                user = (await db.execute(select(User))).scalar_one()  # the request got past sign-in
+                await asyncio.sleep(0.3 if order == "delete first" else 0)
+                try:
+                    return (await billing_router.create_checkout_session(
+                        billing_router.CheckoutSessionRequest(plan="pro_monthly"), user, db))["url"]
+                except HTTPException as e:
+                    return e.status_code
+
+        async def delete():
+            await asyncio.sleep(0.15 if order == "checkout first" else 0)
+            async with pg.maker() as db:
+                return await account_deletion.delete_account(db, {"sub": pg.sub})
+        opened, _ = await asyncio.gather(checkout(), delete())
+        async with pg.maker() as db:
+            users = (await db.execute(select(func.count()).select_from(User))).scalar_one()
+            rows = (await db.execute(select(func.count()).select_from(Subscription))).scalar_one()
+        return opened, users, rows
+    opened, users, rows = pg.run(go())
+    assert (users, rows) == (0, 0) and pg.stripe.open() == []
+    if order == "delete first":
+        assert opened == 401 and pg.stripe.sessions == {}
+    if order == "checkout first":
+        assert str(opened).startswith("https://")  # it did open, and the deletion closed it
+
+
+def test_no_page_opens_when_the_row_is_gone_by_the_time_we_save_the_customer(world, monkeypatch):  # noqa: F811
+    real = stripe_service.create_customer
+
+    async def then_the_account_goes(**kw):
+        async with world.maker() as db:
+            await db.execute(delete(Subscription))
+            await db.commit()
+        return await real(**kw)
+    monkeypatch.setattr(stripe_service, "create_customer", then_the_account_goes)
+    assert buy(world).status_code == 401 and world.stripe.sessions == {}
+
+
 # --- two live subscriptions ---------------------------------------------------
 
 
@@ -341,24 +411,157 @@ def test_two_good_subscriptions_open_the_wider_one_whichever_event_is_last(world
     assert "ALERT 2 live Stripe subscriptions" in caplog.text
 
 
+def test_between_equals_the_row_keeps_the_subscription_it_follows(world, monkeypatch):  # noqa: F811
+    live_row(world, sid="sub_1", plan="pro_monthly")
+    world.stripe_subs.update(sub_1=stripe_sub(), sub_2=stripe_sub(sid="sub_2", created=T0 + DAY))
+    assert post_event(world, monkeypatch, event("customer.subscription.updated", "sub_2"),
+                      world.stripe_subs["sub_2"]).status_code == 200
+    assert world.row().stripe_subscription_id == "sub_1"
+
+
+def test_a_price_we_know_wins_over_one_we_do_not(world, monkeypatch):  # noqa: F811
+    live_row(world, sid="sub_1", plan="pro_monthly")
+    world.stripe_subs.update(sub_1=stripe_sub(), sub_2=stripe_sub(sid="sub_2", price="price_unknown", created=T0 + DAY))
+    world.set_row(stripe_subscription_id="sub_2")  # even if the row follows the unknown one
+    assert post_event(world, monkeypatch, event("customer.subscription.updated", "sub_2"),
+                      world.stripe_subs["sub_2"]).status_code == 200
+    assert (world.row().stripe_subscription_id, world.row().plan) == ("sub_1", "pro_monthly")
+
+
+def test_pro_and_tennis_bought_separately_open_both(world, monkeypatch, caplog):  # noqa: F811
+    soon, later = (int(datetime.now(timezone.utc).timestamp()) + d * DAY for d in (10, 300))
+    live_row(world, sid="sub_1", plan="pro_annual")
+    subs = {"sub_1": stripe_sub(price="price_pro_y", end=later),
+            "sub_2": stripe_sub(sid="sub_2", price="price_ten_m", end=soon, created=T0 + DAY)}
+    world.stripe_subs.update(subs)
+
+    def products():
+        return world.client.get("/billing/entitlements").json()["products"]
+    # Any event for either one, in any order, renewals included.
+    for sid in ("sub_2", "sub_1", "sub_1", "sub_2"):
+        assert post_event(world, monkeypatch, event("customer.subscription.updated", sid), subs[sid]).status_code == 200
+        assert products() == ["pro", "tennis"]
+    assert int(world.row().current_period_end.replace(tzinfo=timezone.utc).timestamp()) == soon
+    assert "ALERT 2 live Stripe subscriptions" in caplog.text
+    # A failing card on one closes only that one.
+    post_event(world, monkeypatch, event("customer.subscription.updated", "sub_2"), {**subs["sub_2"], "status": "past_due"})
+    assert products() == ["pro"] and world.row().plan == "pro_annual"
+    post_event(world, monkeypatch, event("customer.subscription.updated", "sub_2"), subs["sub_2"])
+    assert products() == ["pro", "tennis"]
+    # And when one ends, the other stays, and it is not a lapse.
+    world.paid |= {"sub_1", "sub_2"}
+    post_event(world, monkeypatch, event("customer.subscription.deleted", "sub_1"),
+               {**subs["sub_1"], "status": "canceled", "ended_at": T0 + 9 * DAY})
+    assert products() == ["tennis"] and world.row().stripe_subscription_id == "sub_2"
+    assert world.client.get("/billing/entitlements").json()["founder"] is True
+
+
 # --- Stripe has lost something, or is down ------------------------------------
 
 
-@pytest.mark.parametrize("listed", [True, False])
-def test_a_customer_deleted_in_stripe_can_buy_again_but_not_as_a_founder(world, monkeypatch, listed):  # noqa: F811
+def test_a_customer_deleted_in_stripe_can_buy_again_but_not_as_a_founder(world, monkeypatch):  # noqa: F811
     buy(world)
     sid = world.stripe.pay("cs_1")
     post_event(world, monkeypatch, event("customer.subscription.updated", sid), world.stripe_subs[sid])
     # Deleting the customer ended the subscription, and no event reached us.
     world.stripe_subs[sid] = {**world.stripe_subs[sid], "status": "canceled", "ended_at": T0 + DAY}
     world.stripe.deleted.add("cus_1")
-    if not listed:
-        del world.stripe_subs[sid]  # Stripe has no trace of it at all
     r = buy(world)
     assert r.status_code == 200, r.text
     assert world.row().stripe_customer_id == "cus_2" and checkout_params(world)["customer"] == "cus_2"
     assert "discounts" not in checkout_params(world)
     assert world.client.get("/billing/entitlements").json()["founder"] is False
+    # And again, and again: always the new customer, always one page to pay.
+    for plan in ("pro_annual", "tennis_monthly", "bundle_monthly", "bundle_annual", "pro_monthly"):
+        assert buy(world, plan).status_code == 200
+        assert checkout_params(world)["customer"] == world.row().stripe_customer_id == "cus_2"
+        assert len(world.stripe.open()) == 1
+    assert world.stripe.customers == 2
+
+
+def snapshot(w):
+    row, user = w.row(), w.user_row()
+    return (row.plan, row.status, row.stripe_customer_id, row.stripe_subscription_id, row.current_period_end,
+            user.paid_subscription_ended_at)
+
+
+@pytest.mark.parametrize("gone", ["customer", "subscription"])
+def test_an_id_stripe_does_not_know_proves_nothing(world, monkeypatch, caplog, gone):  # noqa: F811
+    """A valid key for the wrong mode or account answers "no such ..." for
+    every id we hold. That must not end anyone's founder pricing, free their
+    row, or sell them a second subscription."""
+    buy(world)
+    sid = world.stripe.pay("cs_1")
+    paid = event("customer.subscription.updated", sid)
+    post_event(world, monkeypatch, paid, world.stripe_subs[sid])
+    before, kept = snapshot(world), dict(world.stripe_subs)
+    if gone == "customer":
+        world.stripe.unknown.add("cus_1")
+    else:
+        world.stripe_subs.clear()
+    r = buy(world)
+    assert r.status_code == 503 and r.json()["detail"].endswith("try again in a minute.")
+    assert "ALERT Stripe has no" in caplog.text
+    assert snapshot(world) == before and len(world.stripe.sessions) == 1 and world.stripe.customers == 1
+    assert world.client.get("/billing/entitlements").json()["founder"] is True
+    # With the right key back, real events apply as if nothing had happened.
+    world.stripe.unknown.clear()
+    world.stripe_subs.update(kept)
+    switched = {**kept[sid], "items": {"data": [{"price": {"id": "price_bun_y"}}]}}
+    assert post_event(world, monkeypatch, paid, switched).status_code == 200
+    assert (world.row().plan, world.row().status) == ("bundle_annual", "active")
+    assert buy(world).status_code == 409
+
+
+def test_an_unknown_customer_without_a_subscription_is_not_replaced(world):  # noqa: F811
+    world.set_row(stripe_customer_id="cus_1")  # opened a checkout once, never paid
+    world.stripe.unknown.add("cus_1")
+    before = snapshot(world)
+    assert buy(world).status_code == 503
+    assert snapshot(world) == before and world.stripe.customers == 0 and world.stripe.sessions == {}
+
+
+def test_the_row_takes_its_customer_from_a_live_subscription(world, monkeypatch):  # noqa: F811
+    # Found by the user id alone: the row does not know this customer yet.
+    e = {"id": "evt", "type": "customer.subscription.created", "data": {"object": {
+        "id": "sub_1", "customer": "cus_9", "metadata": {"user_id": str(world.user.id)}}}}
+    assert post_event(world, monkeypatch, e, stripe_sub(customer="cus_9")).status_code == 200
+    assert world.row().stripe_customer_id == "cus_9" and world.row().entitlements == {"pro"}
+
+
+def test_combined_plan():
+    both = catalog.combined_plan
+    assert both("pro_annual", ["tennis_monthly"]) == "bundle_annual"
+    assert both("tennis_monthly", ["pro_annual"]) == "bundle_monthly"
+    assert both("pro_monthly", ["pro_annual", None]) == "pro_monthly"
+    assert both("bundle_annual", ["pro_monthly"]) == "bundle_annual"
+    assert both("pro_weekly", ["tennis_annual"]) == "bundle_monthly"  # a legacy plan has no interval
+
+
+def test_an_unknown_id_of_a_subscription_long_over_does_not_block(world):  # noqa: F811
+    # The row already says it ended, so there is nothing left to conclude.
+    world.set_row(stripe_customer_id="cus_1", stripe_subscription_id="sub_old", plan="free", status="canceled")
+    assert buy(world).status_code == 200
+
+
+def test_an_event_from_the_other_mode_is_not_applied(world, monkeypatch, caplog):  # noqa: F811
+    world.set_row(stripe_customer_id="cus_1")
+    e = {**event("customer.subscription.updated", "sub_1"), "livemode": True}  # our key is sk_test_
+    assert post_event(world, monkeypatch, e, stripe_sub()).status_code == 500
+    assert world.row().plan == "premium" and "mode mix-up" in caplog.text
+    assert post_event(world, monkeypatch, {**e, "livemode": False}, stripe_sub()).status_code == 200
+
+
+@pytest.mark.parametrize("key,live", [("sk_live_x", True), ("rk_live_x", True), ("sk_test_x", False), ("", False)])
+def test_paid_launch_in_production_needs_a_live_key(key, live):
+    def load():
+        return Settings(paid_launch=True, app_env="production", stripe_secret_key=key,
+                        stripe_founder_coupon_id="FOUNDER50", beta_auto_premium=False)
+    if live:
+        assert load().stripe_live_key is True
+    else:
+        with pytest.raises(ValueError, match="live Stripe key"):
+            load()
 
 
 def test_a_deleted_customer_who_never_paid_is_still_a_founder(world):  # noqa: F811

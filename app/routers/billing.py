@@ -23,7 +23,8 @@ from app.models.user import User
 from app.services.billing_lock import BillingBusy, checkout_lock, stripe_slot
 from app.services.cognito_accounts import AccountsUnavailable
 from app.services.founder import founder_or_unknown, is_founder
-from app.services.stripe_service import is_missing, stripe_service
+from app.services.stripe_service import StripeRecordMissing, stripe_service
+from app.services.stripe_sessions import is_missing
 
 logger = logging.getLogger(__name__)
 
@@ -108,11 +109,23 @@ FOUNDER_UNKNOWN = (
 )
 CHECKOUT_FAILED = "We couldn't open the checkout just now. You haven't been charged. Please try again in a minute."
 PORTAL_FAILED = "We couldn't open your billing page just now. Please try again in a minute."
-COUPON_BUSY = "Your subscription is being updated right now. Please try again in a minute."
+COUPON_BUSY = "We couldn't apply this coupon just now. Please try again in a minute."
 NO_CUSTOMER = "No Stripe customer found. Please subscribe first."
 
 # Past this a checkout gives up instead of holding its place in line.
 CHECKOUT_SECONDS = 25.0
+
+
+def _account_gone() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="This account was deleted",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def _lock_timed_out(e: DBAPIError) -> bool:
+    return getattr(e.orig, "sqlstate", None) == "55P03"  # lock_not_available
 
 
 def _try_again(detail: str) -> HTTPException:
@@ -263,7 +276,7 @@ async def redeem_coupon(
             .execution_options(populate_existing=True)
         )
     except DBAPIError as e:
-        if getattr(e.orig, "sqlstate", None) != "55P03":  # lock_not_available
+        if not _lock_timed_out(e):
             raise
         await db.rollback()
         raise _try_again(COUPON_BUSY)
@@ -324,6 +337,12 @@ async def redeem_coupon(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="You have already redeemed this coupon",
         )
+    except DBAPIError as e:
+        # Someone else is redeeming the same coupon and holds its row.
+        await db.rollback()
+        if not _lock_timed_out(e):
+            raise
+        raise _try_again(COUPON_BUSY)
 
     return {
         "success": True,
@@ -376,6 +395,12 @@ async def create_checkout_session(
     except BillingBusy as e:
         logger.warning(f"Checkout not opened: {e}")
         raise _try_again(CHECKOUT_FAILED)
+    except StripeRecordMissing as e:
+        logger.error(
+            f"ALERT Stripe has no {e}, which we hold for user {user.id}. Is this the right key and mode? "
+            "Nothing was changed."
+        )
+        raise _try_again(CHECKOUT_FAILED)
     except stripe.StripeError as e:
         logger.error(f"Checkout not opened: {type(e).__name__} code={getattr(e, 'code', None)}")
         raise _try_again(CHECKOUT_FAILED)
@@ -386,6 +411,9 @@ async def create_checkout_session(
 async def _open_checkout(db: AsyncSession, user: User, plan: str, price_id: str) -> str:
     """One user's checkout, start to finish. Runs under checkout_lock."""
     started = time.monotonic()
+    # DELETE /me takes the same lock, so by now it is either done or waiting.
+    if (await db.execute(select(User.id).where(User.id == user.id))).first() is None:
+        raise _account_gone()
     subscription = (
         await db.execute(
             select(Subscription)
@@ -420,10 +448,12 @@ async def _open_checkout(db: AsyncSession, user: User, plan: str, price_id: str)
         customer_id = await stripe_service.create_customer(
             email=user.email, user_id=str(user.id), replaces=old_customer
         )
-        await db.execute(
+        saved = await db.execute(
             update(Subscription).where(Subscription.user_id == user.id).values(stripe_customer_id=customer_id)
         )
         await db.commit()
+        if saved.rowcount != 1:
+            raise _account_gone()  # never open a page nobody could trace
 
     if time.monotonic() - started > CHECKOUT_SECONDS:
         raise BillingBusy("Stripe is slow")
