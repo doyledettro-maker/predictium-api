@@ -23,7 +23,7 @@ import asyncio
 import hashlib
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, NamedTuple, Optional, Set
 
 import stripe
@@ -199,7 +199,9 @@ class StripeService:
     def customer_subscriptions(self, customer_id: str) -> List[Any]:
         """Every subscription the customer has had, from Stripe itself."""
         try:
-            page = stripe.Subscription.list(customer=customer_id, status="all", limit=100)
+            page = stripe.Subscription.list(
+                customer=customer_id, status="all", limit=100, expand=["data.latest_invoice"]
+            )
             return list(page.auto_paging_iter())
         except stripe.InvalidRequestError as e:
             # A customer deleted in Stripe: their subscriptions ended with it.
@@ -222,6 +224,28 @@ class StripeService:
         that never went through and a trial that never converted have none."""
         invoices = stripe.Invoice.list(subscription=subscription_id, status="paid", limit=100)
         return any(_get(i, "total", 0) > 0 for i in _get(invoices, "data", []))
+
+    def retrying_since(self, subs: List[Any]) -> Dict[str, datetime]:
+        """For each subscription whose renewal Stripe is retrying, when the
+        unpaid invoice was made.
+
+        By then Stripe has already moved the period to the new one, so the
+        period end says nothing about what was paid. One that was never paid
+        for at all is left out: its FIRST payment is failing (a bank debit can
+        read "active" for days before that), and that opens nothing.
+        """
+        since = {}
+        for sub in subs:
+            if _get(sub, "status") != "past_due" or not self.was_paid_for(sub["id"]):
+                continue
+            item = (_get(_get(sub, "items", {}), "data", []) or [{}])[0]
+            when = (
+                _get(_get(sub, "latest_invoice"), "created")
+                or _get(item, "current_period_start")
+                or _get(sub, "current_period_start")
+            )
+            since[sub["id"]] = _ts(when) or datetime.now(timezone.utc)
+        return since
 
     def lapsed_at(self, subs: List[Any], theirs: Set[str]) -> Optional[datetime]:
         """When one of the user's own paid subscriptions (`theirs`) first ended
@@ -252,12 +276,23 @@ class StripeService:
 
     def _one_is_missing(self, row: Subscription, subs: List[Any]) -> bool:
         """The row opens more than the subscription it follows, that one has
-        ended, and nothing live is in sight: there was a second one."""
+        ended, and nothing live is in sight: there was a second one. Not
+        missing if we can see it too, ended: both may stop together."""
         followed = [s for s in subs if s["id"] == row.stripe_subscription_id]
         if not followed or any(_is_live(s) for s in subs):
             return False
-        plan = plan_for_price(subscription_price_id(followed[0]), self.settings)
-        return plan is not None and plan_products(row.plan) > plan_products(plan)
+        beside = [
+            s for s in subs
+            if _get(s, "status") == "canceled" and _get(s, "created", 0) <= _ended_at(followed[0])
+            and _ended_at(s) >= _get(followed[0], "created", 0)
+        ]
+        seen = set()
+        for s in [*followed, *beside]:
+            plan = plan_for_price(subscription_price_id(s), self.settings)
+            if plan is None:
+                return False
+            seen |= plan_products(plan)
+        return not plan_products(row.plan) <= seen
 
     async def record_lapse(self, db: AsyncSession, row: Subscription, subs: List[Any]) -> None:
         """Persist the end of a paid subscription on the user: once, for good.
@@ -342,7 +377,7 @@ class StripeService:
 
         await self.record_lapse(db, row, subs)
         try:
-            self._settle(row, subs)
+            self._settle(row, subs, await asyncio.to_thread(self.retrying_since, subs))
         except WebhookNotApplied as e:
             # Still billed, so still no second checkout.
             logger.error(f"ALERT live subscription not applied: {e}")
@@ -391,7 +426,7 @@ class StripeService:
     def retrieve_subscription(self, subscription_id: str) -> Any:
         """Read the subscription's current state from Stripe (the source of
         truth; isolated so tests can stub it)."""
-        return stripe.Subscription.retrieve(subscription_id)
+        return stripe.Subscription.retrieve(subscription_id, expand=["latest_invoice"])
 
     async def _locked_row(self, db: AsyncSession, column: Any, value: Any) -> Optional[Subscription]:
         # stripe_customer_id is not unique in the schema; never raise on a
@@ -504,7 +539,7 @@ class StripeService:
                     followed = None
             if followed or not row.has_live_stripe_subscription:
                 await self.record_lapse(db, row, subs)
-        self._settle(row, subs)
+        self._settle(row, subs, await asyncio.to_thread(self.retrying_since, subs))
         await db.commit()
         logger.info(
             f"Synced {stripe_status} {subscription_id}: row follows {row.stripe_subscription_id} "
@@ -512,7 +547,7 @@ class StripeService:
         )
         return row
 
-    def _settle(self, row: Subscription, subs: List[Any]) -> None:
+    def _settle(self, row: Subscription, subs: List[Any], retrying: Dict[str, datetime]) -> None:
         """Write the subscription this user's access comes from onto the row.
 
         One row per user, many subscriptions over a lifetime. One that is live
@@ -526,14 +561,27 @@ class StripeService:
         then names the bundle, which opens the same products. If one of them
         is on another Stripe customer by mistake, the row follows that one and
         keeps its own customer id, so between the two we still see both.
+
+        `retrying` is retrying_since(subs): the ones past due but paid before.
         """
+        settings = self.settings
+        longest = timedelta(days=settings.past_due_access_days)
+
+        def good(sub: Any) -> bool:
+            return _get(sub, "status") in GOOD_STRIPE_STATUSES
+
+        def opens(sub: Any) -> bool:
+            if good(sub):
+                return True
+            since = retrying.get(sub["id"])
+            return bool(since and settings.past_due_grants_access and since + longest > datetime.now(timezone.utc))
 
         def standing(sub: Any) -> tuple:
             plan = plan_for_price(subscription_price_id(sub), self.settings)
             return (
-                _get(sub, "status") in GOOD_STRIPE_STATUSES,
+                good(sub),
                 plan is not None,
-                _get(sub, "status") == "past_due",
+                sub["id"] in retrying,
                 bool(row.stripe_customer_id) and _get(sub, "customer") != row.stripe_customer_id,
                 len(plan_products(plan)),
                 sub["id"] == row.stripe_subscription_id,
@@ -557,9 +605,18 @@ class StripeService:
                 # A price we do not know is a configuration error, never a
                 # silent downgrade: raise so Stripe retries while it is fixed.
                 raise WebhookNotApplied(f"unknown price id {price_id} on {sub['id']}")
-            paying = [s for s in live if standing(s)[:2] == (True, True)] or [sub]
+            paying = [s for s in live if opens(s) and standing(s)[1]] or [sub]
             row.plan = combined_plan(plan, [plan_for_price(subscription_price_id(s), self.settings) for s in paying])
-            ends = [end for end in map(period_end, paying if row.plan != plan else [sub]) if end]
+
+            def ends_at(s: Any) -> Optional[datetime]:
+                if s["id"] not in retrying:
+                    return period_end(s)
+                if not good(sub):
+                    return retrying[s["id"]]  # the model adds PAST_DUE_ACCESS_DAYS
+                # Beside a good one the row is active, so say it in its terms.
+                return retrying[s["id"]] + longest - timedelta(hours=settings.subscription_grace_hours)
+
+            ends = [end for end in map(ends_at, paying if row.plan != plan else [sub]) if end]
             row.current_period_end = min(ends, default=None)
             # Never replaced here: another customer is a mistake or someone
             # else's, and a new one after a deletion is saved by checkout.
@@ -569,7 +626,10 @@ class StripeService:
             # is how a repeat of this event, or a checkout, knows it too.
             row.plan = row.plan if self._one_is_missing(row, subs) else "free"
             row.current_period_end = period_end(sub)
-        row.status = STATUS_MAP.get(_get(sub, "status", ""), "expired")
+        status = STATUS_MAP.get(_get(sub, "status", ""), "expired")
+        if status == "past_due" and sub["id"] not in retrying:
+            status = "expired"  # never paid for: like unpaid, it opens nothing
+        row.status = status
         row.stripe_subscription_id = sub["id"]
         row.trial_ends_at = _ts(_get(sub, "trial_end"))
 

@@ -528,6 +528,26 @@ def test_launch_check_reads_real_stripe_objects(settings, monkeypatch):  # noqa:
     monkeypatch.setattr(settings, "beta_auto_premium", False)
     monkeypatch.setattr(settings, "paid_launch", True)
     assert [line for ok, line in launch_check.checks() if not ok] == []
+    # Tennis alone is a valid launch, with the beta grant still on.
+    pro = ("stripe_pro_monthly_price_id", "stripe_pro_annual_price_id",
+           "stripe_bundle_monthly_price_id", "stripe_bundle_annual_price_id")
+    with monkeypatch.context() as m:
+        for name in pro:
+            m.setattr(settings, name, "")
+        m.setattr(settings, "beta_auto_premium", True)
+        lines = list(launch_check.checks())
+        assert [line for ok, line in lines if not ok] == []
+        assert sum("NOT ON SALE" in line for _, line in lines) == 4
+        assert (True, "On sale: tennis_monthly, tennis_annual") in lines
+        # Half a pair is a forgotten price id, and nothing at all is no launch.
+        m.setattr(settings, "stripe_tennis_annual_price_id", "")
+        assert [line for ok, line in launch_check.checks() if not ok] == [
+            "tennis_annual and tennis_monthly: both on sale or neither"]
+        m.setattr(settings, "stripe_tennis_monthly_price_id", "")
+        assert "On sale: nothing" in [line for ok, line in launch_check.checks() if not ok]
+    monkeypatch.setattr(settings, "beta_auto_premium", True)
+    assert any("BETA_AUTO_PREMIUM" in line for ok, line in launch_check.checks() if not ok)
+    monkeypatch.setattr(settings, "beta_auto_premium", False)
     coupon["redeem_by"] = 1798783200  # founders who buy later would be refused
     assert [line for ok, line in launch_check.checks() if not ok] == [
         "FOUNDER50: percent_off=50.0 duration=forever valid=True limits=redeem_by (want none)"]

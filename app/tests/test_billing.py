@@ -53,6 +53,8 @@ def settings(monkeypatch):
     monkeypatch.setattr(s, "stripe_managed_payments", False)
     monkeypatch.setattr(s, "beta_auto_premium", True)
     monkeypatch.setattr(s, "frontend_url", "https://www.predictium.ai")
+    monkeypatch.setattr(s, "past_due_grants_access", True)
+    monkeypatch.setattr(s, "past_due_access_days", 21)
     for k in ("stripe_weekly_price_id", "stripe_monthly_price_id", "stripe_season_price_id",
               "stripe_premium_price_id", "stripe_data_api_price_id"):
         monkeypatch.setattr(s, k, "")
@@ -248,16 +250,25 @@ class FakeStripe:
         self.paid.add(sid)
         return sid
 
-    def subscription_list(self, customer, status, limit):
+    @staticmethod
+    def _shown(d, expanded):
+        """Stripe answers a bare invoice id unless asked to expand it."""
+        invoice = d.get("latest_invoice")
+        if not expanded and isinstance(invoice, dict):
+            return _obj({**d, "latest_invoice": invoice["id"]})
+        return _obj(d)
+
+    def subscription_list(self, customer, status, limit, expand=()):
         assert status == "all"
         if customer in self.deleted | self.unknown:
             raise missing("customer")
-        return self._page([_obj(d) for d in self.subs.values() if d["customer"] == customer])
+        return self._page([self._shown(d, "data.latest_invoice" in expand)
+                           for d in self.subs.values() if d["customer"] == customer])
 
-    def subscription_retrieve(self, sid):
+    def subscription_retrieve(self, sid, expand=()):
         if sid not in self.subs or self.subs[sid]["customer"] in self.unknown:
             raise missing("subscription")
-        return _obj(self.subs[sid])
+        return self._shown(self.subs[sid], "latest_invoice" in expand)
 
     def invoice_list(self, subscription, status, limit):
         assert status == "paid"
@@ -449,6 +460,45 @@ def test_checkout_refusals(world, settings, monkeypatch):
     assert r.status_code == 409
 
 
+PRO_PLANS = ("pro_monthly", "pro_annual", "bundle_monthly", "bundle_annual")
+
+
+def test_a_tennis_only_launch(world, settings, monkeypatch):
+    """Doyle, 2026-12-25: Tennis opens first. A plan without a price id is not
+    on sale, and the launch settings accept that."""
+    from app.config import Settings
+
+    for plan in PRO_PLANS:
+        monkeypatch.setattr(settings, catalog.PLANS[plan].price_setting, "")
+        r = world.client.post("/billing/create-checkout-session", json={"plan": plan})
+        assert r.status_code == 503 and r.json()["detail"] == "This plan is not on sale yet"
+    assert world.calls == []
+    for plan in ("tennis_monthly", "tennis_annual"):
+        assert world.client.post("/billing/create-checkout-session", json={"plan": plan}).status_code == 200
+
+    launch = dict(paid_launch=True, app_env="production", stripe_secret_key="sk_live_x",
+                  stripe_founder_coupon_id="FOUNDER50", stripe_tennis_monthly_price_id="price_t")
+    # Everything but tennis is still free, so new users still get the beta grant...
+    assert Settings(**launch).beta_auto_premium is True
+    # ...until any plan that opens Pro has a price.
+    for plan in PRO_PLANS:
+        with pytest.raises(ValueError, match="BETA_AUTO_PREMIUM=false"):
+            Settings(**launch, **{catalog.PLANS[plan].price_setting: "price_p"})
+
+
+def test_buying_tennis_does_not_take_the_beta_away(world, settings, monkeypatch):
+    # has_premium_access opens the NBA game detail, free for all in the beta.
+    def premium():
+        return world.client.get("/billing/subscription").json()["has_premium_access"]
+    assert premium() is True
+    live_row(world, sid="sub_1", plan="tennis_monthly")
+    assert premium() is True
+    world.set_row(plan="free", status="canceled")
+    assert premium() is True
+    monkeypatch.setattr(settings, "beta_auto_premium", False)  # Pro is on sale
+    assert premium() is False
+
+
 def test_portal_needs_no_body_and_returns_to_billing(world):
     world.set_row(stripe_customer_id="cus_1")
     r = world.client.post("/billing/create-portal-session")
@@ -549,11 +599,89 @@ def test_cancellation_returns_the_user_to_free(world, monkeypatch):
     assert (row.plan, row.status) == ("free", "canceled") and row.entitlements == frozenset()
 
 
-def test_payment_failure_marks_past_due_and_locks(world, monkeypatch):
+def failed_renewal(interval_days=30, days_ago=0, paid_before=True, sid="sub_1", price="price_pro_m"):
+    """What Stripe shows once a renewal has failed: past_due, and the period
+    has ALREADY moved to the new one that nobody paid for."""
+    renewed = int(datetime.now(timezone.utc).timestamp()) - days_ago * DAY
+    s = stripe_sub(status="past_due", sid=sid, price=price, end=renewed + interval_days * DAY, end_on_item=True)
+    s["items"]["data"][0]["current_period_start"] = renewed
+    # A little after the renewal, so a test can tell the two apart.
+    s["latest_invoice"] = {"id": "in_new", "created": renewed + 7200, "status": "open"}
+    return s
+
+
+PAYMENT_FAILED = {"id": "evt_4", "type": "invoice.payment_failed",
+                  "data": {"object": {"id": "in_new", "customer": "cus_1", "subscription": "sub_1"}}}
+
+
+@pytest.mark.parametrize("price,plan,interval", [
+    ("price_ten_m", "tennis_monthly", 30), ("price_ten_y", "tennis_annual", 365)])
+def test_access_lasts_while_stripe_retries_a_failed_renewal_and_is_capped(
+        world, monkeypatch, price, plan, interval):
+    # Doyle, 2026-12-25: people keep access while Stripe retries a failed card.
+    live_row(world, sid="sub_1", plan=plan)
+
+    def products(days_ago):
+        s = failed_renewal(interval, days_ago, price=price)
+        assert post_event(world, monkeypatch, PAYMENT_FAILED, s).status_code == 200
+        got = world.client.get("/billing/entitlements").json()
+        assert got["status"] == "past_due" and got["plan"] == plan
+        due = world.row().current_period_end.replace(tzinfo=timezone.utc)
+        assert due.timestamp() == s["latest_invoice"]["created"]  # the unpaid invoice, not the new period
+        return got["products"]
+    assert products(0) == products(14) == products(20) == ["tennis"]
+    # The last event never came. A new period of a month, or a YEAR, was never
+    # paid for, and must not be given away.
+    assert products(22) == []
+    # The card works after all: back to normal.
+    assert post_event(world, monkeypatch, {**PAYMENT_FAILED, "type": "invoice.paid"},
+                      stripe_sub(price=price)).status_code == 200
+    got = world.client.get("/billing/entitlements").json()
+    assert (got["status"], got["products"]) == ("active", ["tennis"])
+
+
+@pytest.mark.parametrize("final", ["canceled", "unpaid"])
+def test_access_ends_when_stripe_gives_up(world, monkeypatch, final):
+    live_row(world, sid="sub_1", plan="pro_monthly")
+    post_event(world, monkeypatch, PAYMENT_FAILED, failed_renewal(days_ago=2))
+    assert world.row().entitlements == {"pro"}
+    over = {**failed_renewal(days_ago=2), "status": final, "ended_at": T0 + DAY if final == "canceled" else None}
+    kind = "customer.subscription.deleted" if final == "canceled" else "customer.subscription.updated"
+    e = {"id": "evt_5", "type": kind, "data": {"object": {"id": "sub_1", "customer": "cus_1"}}}
+    assert post_event(world, monkeypatch, e, over).status_code == 200
+    assert world.row().entitlements == frozenset()
+    # Canceled is the end, for founder pricing too. Unpaid can still be paid.
+    assert world.client.get("/billing/entitlements").json()["founder"] is (final == "unpaid")
+
+
+def test_a_first_payment_that_never_succeeds_opens_nothing(world, monkeypatch):
+    # A bank debit: Stripe says active at once, then the money never arrives.
+    world.set_row(stripe_customer_id="cus_1")
+    e = {"id": "evt", "type": "customer.subscription.updated",
+         "data": {"object": {"id": "sub_1", "customer": "cus_1"}}}
+    for status in ("incomplete", "past_due", "unpaid", "incomplete_expired"):
+        s = {**failed_renewal(), "status": status}
+        world.stripe_subs["sub_1"] = s
+        event = stripe.Event.construct_from(e, "k")
+        monkeypatch.setattr(stripe_service, "verify_webhook_signature", lambda payload, signature: event)
+        r = world.client.post("/webhooks/stripe", content=b"{}", headers={"Stripe-Signature": "x"})
+        assert r.status_code == 200
+        got = world.client.get("/billing/entitlements").json()
+        assert (got["products"], got["paid"], got["founder"]) == ([], False, True), status
+        assert got["status"] != "past_due"
+
+
+def test_without_an_invoice_to_read_the_new_period_start_is_used(world, monkeypatch):
+    live_row(world, sid="sub_1", plan="pro_annual")
+    s = {**failed_renewal(365, days_ago=22), "latest_invoice": "in_new"}  # not expanded
+    post_event(world, monkeypatch, PAYMENT_FAILED, s)
+    assert world.row().status == "past_due" and world.row().entitlements == frozenset()
+
+
+def test_payment_failure_locks_when_the_setting_is_off(world, settings, monkeypatch):
+    monkeypatch.setattr(settings, "past_due_grants_access", False)
     world.set_row(stripe_customer_id="cus_1", stripe_subscription_id="sub_1", plan="pro_monthly")
-    event = {"id": "evt_4", "type": "invoice.payment_failed",
-             "data": {"object": {"id": "in_1", "customer": "cus_1", "subscription": "sub_1"}}}
-    assert post_event(world, monkeypatch, event, stripe_sub(status="past_due")).status_code == 200
+    assert post_event(world, monkeypatch, PAYMENT_FAILED, failed_renewal()).status_code == 200
     assert world.row().status == "past_due" and world.row().entitlements == frozenset()
 
 
@@ -597,7 +725,7 @@ def test_every_stripe_status_maps_to_an_internal_one():
 def test_unpaid_opens_nothing_even_when_past_due_does(world, settings, monkeypatch):
     # Stripe has given up retrying. The subscription still exists, so no
     # second checkout, but it opens nothing until it is paid.
-    monkeypatch.setattr(settings, "past_due_grants_access", True)
+    assert settings.past_due_grants_access is True
     live_row(world, sid="sub_1", plan="pro_monthly")
     event = {"id": "evt_u", "type": "customer.subscription.updated",
              "data": {"object": {"id": "sub_1", "customer": "cus_1"}}}
@@ -694,7 +822,7 @@ def test_coupon_cannot_overwrite_a_paying_row(world):
 def test_paid_launch_refuses_a_fail_open_configuration():
     from app.config import Settings
     with pytest.raises(Exception) as e:
-        Settings(paid_launch=True)
+        Settings(paid_launch=True, stripe_pro_monthly_price_id="price_x")
     for name in ("STRIPE_FOUNDER_COUPON_ID", "BETA_AUTO_PREMIUM=false"):
         assert name in str(e.value)
     ok = Settings(paid_launch=True, stripe_founder_coupon_id="FOUNDER50", beta_auto_premium=False)
@@ -702,10 +830,16 @@ def test_paid_launch_refuses_a_fail_open_configuration():
 
 
 def test_past_due_access_is_a_deliberate_setting(settings, monkeypatch):
-    s = sub(status="past_due", current_period_end=NOW + timedelta(days=5))
+    from app.config import Settings
+
+    assert Settings.model_fields["past_due_grants_access"].default is True  # Doyle, 2026-12-25
+    assert Settings.model_fields["past_due_access_days"].default == 21
+    s = sub(status="past_due", current_period_end=NOW)  # when the unpaid invoice was due
+    assert s.is_active_at(NOW + timedelta(days=20, hours=23)) is True
+    assert s.is_active_at(NOW + timedelta(days=21)) is False
+    assert sub(status="past_due").is_active_at(NOW) is False  # no date, no access
+    monkeypatch.setattr(settings, "past_due_grants_access", False)
     assert s.is_active_at(NOW) is False
-    monkeypatch.setattr(settings, "past_due_grants_access", True)
-    assert s.is_active_at(NOW) is True
     assert s.has_live_stripe_subscription is True
 
 

@@ -37,11 +37,13 @@ def checks():
     mode = "live" if s.stripe_live_key else "test"
     yield True, f"Stripe key mode: {mode}"
 
+    on_sale = []
     for plan in PLANS:
         pid = price_id_for(plan, s)
         if not pid:
-            yield False, f"{plan}: no price id configured"
+            yield True, f"{plan}: NOT ON SALE (no price id); checkout answers 503"
             continue
+        on_sale.append(plan)
         price = stripe.Price.retrieve(pid)
         recurring = field(price, "recurring")
         ok = (
@@ -55,6 +57,11 @@ def checks():
         yield ok, f"{plan}: {pid} active={field(price, 'active')} livemode={field(price, 'livemode')} " \
                   f"amount={field(price, 'unit_amount')} (want {PLANS[plan].amount_cents}) " \
                   f"interval={field(recurring, 'interval')} (want {PLANS[plan].interval})"
+
+    yield bool(on_sale), f"On sale: {', '.join(on_sale) or 'nothing'}"
+    for monthly in [p for p in PLANS if p.endswith("_monthly")]:
+        pair = {monthly, monthly.replace("_monthly", "_annual")}
+        yield len(pair & set(on_sale)) != 1, f"{' and '.join(sorted(pair))}: both on sale or neither"
 
     for pid, plan in retired_prices(s.stripe_retired_price_ids).items():
         price = stripe.Price.retrieve(pid)
@@ -81,7 +88,13 @@ def checks():
 
     yield True, f"Founder sign-ups close {FOUNDER_CUTOFF.isoformat()} (fixed in app/billing_catalog.py)"
     yield True, f"STRIPE_MANAGED_PAYMENTS={s.stripe_managed_payments}"
-    yield not s.beta_auto_premium, f"BETA_AUTO_PREMIUM={s.beta_auto_premium}"
+    yield not s.beta_auto_premium or not s.pro_on_sale, (
+        f"BETA_AUTO_PREMIUM={s.beta_auto_premium} (must be False once Pro is on sale; Pro on sale: {s.pro_on_sale})"
+    )
+    yield True, (
+        f"Access while Stripe retries a card: {s.past_due_grants_access}, at most {s.past_due_access_days} days. "
+        "Check by hand that the Dashboard's retry window is at least 5 days shorter"
+    )
     yield s.paid_launch, f"PAID_LAUNCH={s.paid_launch}"
 
 

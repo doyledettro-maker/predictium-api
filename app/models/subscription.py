@@ -34,7 +34,8 @@ class Subscription(Base):
         plan: Subscription plan - free or premium
         status: Subscription status - trialing, active, past_due, canceled, expired
         trial_ends_at: When the trial period ends
-        current_period_end: When the current billing period ends
+        current_period_end: When the current billing period ends; while
+            past_due, when the unpaid invoice was due
         created_at: When the subscription was created
         updated_at: When the subscription was last updated
     """
@@ -112,14 +113,20 @@ class Subscription(Base):
         `current_period_end` plus a grace window, so a late renewal webhook
         does not lock out a paying user while a lapsed one stops reading as
         active. A row with no Stripe subscription and no period end (the beta
-        auto-grant) keeps its status as written.
+        auto-grant) keeps its status as written. While Stripe retries a card
+        (past_due) access goes on for PAST_DUE_ACCESS_DAYS at most.
         """
         now = now or datetime.now(timezone.utc)
         if self.status == "trialing":
             return self.trial_ends_at is None or _aware(self.trial_ends_at) > now
-        if self.status == "past_due" and not get_settings().past_due_grants_access:
-            return False
-        if self.status not in ("active", "past_due"):
+        if self.status == "past_due":
+            # Here current_period_end is when the unpaid invoice was due, not
+            # the end of the new period Stripe has already moved to.
+            settings = get_settings()
+            if not settings.past_due_grants_access or self.current_period_end is None:
+                return False
+            return _aware(self.current_period_end) + timedelta(days=settings.past_due_access_days) > now
+        if self.status != "active":
             return False
         if self.current_period_end is None:
             return True
@@ -148,6 +155,10 @@ class Subscription(Base):
     @property
     def has_premium_access(self) -> bool:
         """Check if user has Premium access (any pro plan or legacy premium)."""
+        if self.stripe_subscription_id and get_settings().beta_auto_premium:
+            # Every new user still gets this for free, so somebody who bought
+            # Tennis (or stopped) must not end up with less than they had.
+            return True
         return self.is_active and (
             self.plan in ("premium", "pro_weekly", "pro_monthly", "pro_season")
             or PRODUCT_PRO in plan_products(self.plan)

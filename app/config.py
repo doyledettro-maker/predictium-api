@@ -64,7 +64,7 @@ class Settings(BaseSettings):
     # app.billing_catalog.FOUNDER_CUTOFF.
     stripe_founder_coupon_id: str = ""
     # Stripe Managed Payments (Stripe as merchant of record) on new Checkout
-    # Sessions. Not chosen: off means the session is built exactly as if this
+    # Sessions. Chosen, waiting for Stripe's approval: off means the session is built exactly as if this
     # did not exist. Read docs/BILLING_CONTRACT.md before turning it on.
     stripe_managed_payments: bool = False
     # Where Stripe sends the buyer back. Checkout and portal URLs are built
@@ -76,12 +76,16 @@ class Settings(BaseSettings):
     # A paid subscription stays active this long past current_period_end, so
     # a late renewal webhook does not lock a paying user out.
     subscription_grace_hours: int = 72
-    # A past_due subscription (Stripe is retrying the card) grants nothing by
-    # default: a deliberate product call, flip to keep access during retries.
-    past_due_grants_access: bool = False
+    # A renewal failed and Stripe is retrying the card: they keep access
+    # (Doyle, 2026-12-25) until Stripe cancels it or marks it unpaid.
+    past_due_grants_access: bool = True
+    # ...and never longer than this after the unpaid invoice, in case the
+    # event that ends it is lost. It must outlast the retry window set in the
+    # Stripe Dashboard: 14 days, plus 3 for Stripe to redeliver, plus slack.
+    past_due_access_days: int = 21
     # True from paid launch. Startup then refuses a configuration that would
     # be wrong for paying users: no founder coupon (founders cannot check out)
-    # or the beta auto-grant.
+    # or the beta auto-grant once Pro is on sale.
     paid_launch: bool = False
 
     @model_validator(mode="after")
@@ -102,7 +106,7 @@ class Settings(BaseSettings):
                 name
                 for name, ok in (
                     ("STRIPE_FOUNDER_COUPON_ID", bool(self.stripe_founder_coupon_id)),
-                    ("BETA_AUTO_PREMIUM=false", not self.beta_auto_premium),
+                    ("BETA_AUTO_PREMIUM=false", not self.beta_auto_premium or not self.pro_on_sale),
                     ("a live Stripe key when APP_ENV=production", self.stripe_live_key or not self.is_production),
                 )
                 if not ok
@@ -195,6 +199,14 @@ class Settings(BaseSettings):
         return (
             f"{why} (APP_ENV={self.app_env}); CORS allows only {self.cors_origins}, so browser "
             "calls from the site will fail. Set ALLOWED_ORIGINS=https://www.predictium.ai,https://predictium.ai."
+        )
+
+    @property
+    def pro_on_sale(self) -> bool:
+        """Whether any plan that opens Pro has a price. Tennis opens first."""
+        return bool(
+            self.stripe_pro_monthly_price_id or self.stripe_pro_annual_price_id
+            or self.stripe_bundle_monthly_price_id or self.stripe_bundle_annual_price_id
         )
 
     @property

@@ -10,7 +10,7 @@ import asyncio
 import os
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -443,9 +443,25 @@ def test_pro_and_tennis_bought_separately_open_both(world, monkeypatch, caplog):
         assert products() == ["pro", "tennis"]
     assert int(world.row().current_period_end.replace(tzinfo=timezone.utc).timestamp()) == soon
     assert "ALERT 2 live Stripe subscriptions" in caplog.text
-    # A failing card on one closes only that one.
-    post_event(world, monkeypatch, event("customer.subscription.updated", "sub_2"), {**subs["sub_2"], "status": "past_due"})
-    assert products() == ["pro"] and world.row().plan == "pro_annual"
+    # A failing card on one: it stays open while Stripe retries, then closes,
+    # and only that one.
+    def failing(days_ago, status="past_due"):
+        made = int(datetime.now(timezone.utc).timestamp()) - days_ago * DAY
+        post_event(world, monkeypatch, event("customer.subscription.updated", "sub_2"),
+                   {**subs["sub_2"], "status": status, "latest_invoice": {"id": "in_x", "created": made}})
+        return products()
+    assert failing(1) == ["pro", "tennis"]
+    until = world.row().current_period_end.replace(tzinfo=timezone.utc) + timedelta(hours=72)
+    assert abs(until - datetime.now(timezone.utc) - timedelta(days=20)) < timedelta(minutes=1)
+    assert failing(22) == ["pro"] and world.row().plan == "pro_annual"
+    # The same when it is only seen in the customer's list, on the other's event.
+    world.set_row(plan="bundle_annual")
+    post_event(world, monkeypatch, event("customer.subscription.updated", "sub_1"), subs["sub_1"])
+    assert products() == ["pro"]
+    assert failing(1) == ["pro", "tennis"] and failing(1, "unpaid") == ["pro"]
+    with monkeypatch.context() as m:
+        m.setattr(stripe_service.settings, "past_due_grants_access", False)
+        assert failing(1) == ["pro"]
     post_event(world, monkeypatch, event("customer.subscription.updated", "sub_2"), subs["sub_2"])
     assert products() == ["pro", "tennis"]
     # And when one ends, the other stays, and it is not a lapse.
@@ -534,6 +550,32 @@ def test_a_followed_subscription_stripe_does_not_know_is_no_lapse_and_no_loop(wo
     assert post_event(world, monkeypatch, e, ends(world, "sub_1", T0 + DAY)).status_code == 200
     assert world.client.get("/billing/entitlements").json()["founder"] is True
     assert world.row().stripe_subscription_id == "sub_9" and "ALERT Stripe has no sub_9" in caplog.text
+
+
+@pytest.mark.parametrize("order", [("sub_1", "sub_2"), ("sub_2", "sub_1")])
+def test_two_that_end_together_are_both_found_and_it_is_a_lapse(world, monkeypatch, order):  # noqa: F811
+    # Pro and Tennis on one customer, both canceled before either event lands.
+    live_row(world, sid="sub_1", plan="bundle_monthly")
+    world.stripe_subs.update(sub_1=stripe_sub(), sub_2=stripe_sub(sid="sub_2", price="price_ten_m"))
+    world.paid |= {"sub_1", "sub_2"}
+    for sid in ("sub_1", "sub_2"):
+        ends(world, sid, T0 + 9 * DAY)
+    for sid in order:
+        e = event("customer.subscription.deleted", sid)
+        assert post_event(world, monkeypatch, e, world.stripe_subs[sid]).status_code == 200
+    got = world.client.get("/billing/entitlements").json()
+    assert (got["products"], got["plan"], got["founder"]) == ([], "free", False)
+
+
+def test_one_that_ended_long_before_is_not_the_missing_one(world, monkeypatch):  # noqa: F811
+    live_row(world, sid="sub_1", plan="bundle_monthly")
+    world.stripe_subs.update(
+        sub_0=stripe_sub(sid="sub_0", status="canceled", price="price_ten_m", created=T0 - 90 * DAY, ended_at=T0 - DAY),
+        sub_1=stripe_sub())
+    world.paid.add("sub_1")
+    e = event("customer.subscription.deleted", "sub_1")
+    assert post_event(world, monkeypatch, e, ends(world, "sub_1", T0 + 9 * DAY)).status_code == 200
+    assert world.client.get("/billing/entitlements").json()["founder"] is True
 
 
 def test_a_real_bundle_that_ends_is_still_a_lapse(world, monkeypatch):  # noqa: F811
