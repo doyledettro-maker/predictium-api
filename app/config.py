@@ -3,12 +3,11 @@ Application configuration using Pydantic Settings.
 All settings are loaded from environment variables.
 """
 
-from datetime import datetime
 from functools import lru_cache
 from typing import List
 from urllib.parse import quote, urlsplit, urlunsplit
 
-from pydantic import field_validator, model_validator
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -55,12 +54,15 @@ class Settings(BaseSettings):
     stripe_tennis_annual_price_id: str = ""
     stripe_bundle_monthly_price_id: str = ""
     stripe_bundle_annual_price_id: str = ""
-    # FOUNDER50: percent_off 50, duration forever. Applied server-side at
-    # checkout to every founder; empty disables it.
+    # FOUNDER50: percent_off 50, duration forever. Applied server-side to a
+    # founder's checkout. Empty refuses a founder's checkout (503) rather than
+    # charging them full price. Who is a founder is not a setting: see
+    # app.billing_catalog.FOUNDER_CUTOFF.
     stripe_founder_coupon_id: str = ""
-    # A founder is any user created before this instant (ISO 8601, UTC).
-    # Empty means paid launch has not happened, so every user is a founder.
-    founder_cutoff_utc: str = ""
+    # Stripe Managed Payments (Stripe as merchant of record) on new Checkout
+    # Sessions. Not chosen: off means the session is built exactly as if this
+    # did not exist. Read docs/BILLING_CONTRACT.md before turning it on.
+    stripe_managed_payments: bool = False
     # Where Stripe sends the buyer back. Checkout and portal URLs are built
     # here from this, never taken from the client.
     frontend_url: str = "https://www.predictium.ai"
@@ -74,18 +76,9 @@ class Settings(BaseSettings):
     # default: a deliberate product call, flip to keep access during retries.
     past_due_grants_access: bool = False
     # True from paid launch. Startup then refuses a configuration that would
-    # fail open: no founder cutoff (everyone a founder), no founder coupon
-    # (founders get promo codes instead of 50%), or the beta auto-grant.
+    # be wrong for paying users: no founder coupon (founders cannot check out)
+    # or the beta auto-grant.
     paid_launch: bool = False
-
-    @field_validator("founder_cutoff_utc")
-    @classmethod
-    def _founder_cutoff_is_iso(cls, v: str) -> str:
-        """A malformed cutoff fails at startup, never inside a billing read."""
-        raw = (v or "").strip()
-        if raw:
-            datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        return raw
 
     @model_validator(mode="after")
     def _paid_launch_is_closed(self) -> "Settings":
@@ -93,7 +86,6 @@ class Settings(BaseSettings):
             missing = [
                 name
                 for name, ok in (
-                    ("FOUNDER_CUTOFF_UTC", bool(self.founder_cutoff_utc)),
                     ("STRIPE_FOUNDER_COUPON_ID", bool(self.stripe_founder_coupon_id)),
                     ("BETA_AUTO_PREMIUM=false", not self.beta_auto_premium),
                 )

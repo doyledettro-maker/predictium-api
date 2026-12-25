@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, List, Optional
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String, func
+from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, String, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -123,6 +123,9 @@ class CouponRedemption(Base):
     """
 
     __tablename__ = "coupon_redemptions"
+    # Matches the production DDL (Predictium_Front_End database/migrations/
+    # 004_coupon_redemptions.sql, UNIQUE(user_id, coupon_code)).
+    __table_args__ = (UniqueConstraint("user_id", "coupon_code"),)
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

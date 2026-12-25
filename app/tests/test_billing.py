@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+import stripe
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import select
@@ -27,7 +28,9 @@ from app.routers import billing as billing_router
 from app.routers import webhooks as webhooks_router
 import importlib
 svc_module = importlib.import_module("app.services.stripe_service")
-from app.services.stripe_service import STATUS_MAP, stripe_service, subscription_period_end
+from app.services import cognito_accounts, founder as founder_module
+from app.services.stripe_fields import period_end
+from app.services.stripe_service import STATUS_MAP, stripe_service
 
 NOW = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
 PRICES = {
@@ -46,7 +49,8 @@ def settings(monkeypatch):
     for k, v in PRICES.items():
         monkeypatch.setattr(s, k, v)
     monkeypatch.setattr(s, "stripe_founder_coupon_id", "FOUNDER50")
-    monkeypatch.setattr(s, "founder_cutoff_utc", "")
+    monkeypatch.setattr(s, "stripe_managed_payments", False)
+    monkeypatch.setattr(s, "beta_auto_premium", True)
     monkeypatch.setattr(s, "frontend_url", "https://www.predictium.ai")
     for k in ("stripe_weekly_price_id", "stripe_monthly_price_id", "stripe_season_price_id",
               "stripe_premium_price_id", "stripe_data_api_price_id"):
@@ -85,14 +89,48 @@ def test_price_mapping_round_trips_and_empty_never_matches(settings):
     assert catalog.plan_for_price("price_unknown", settings) is None
 
 
-def test_founder_rule(settings, monkeypatch):
-    # Before launch (no cutoff), everyone is a founder.
-    assert catalog.is_founder(NOW, settings) is True
-    monkeypatch.setattr(settings, "founder_cutoff_utc", "2026-12-07T00:00:00Z")
-    assert catalog.is_founder(datetime(2026, 12, 6, 23, 59, tzinfo=timezone.utc), settings) is True
-    assert catalog.is_founder(datetime(2026, 12, 7, 0, 0, tzinfo=timezone.utc), settings) is False
-    assert catalog.is_founder(datetime(2026, 12, 1), settings) is True  # naive reads as UTC
-    assert catalog.is_founder(None, settings) is False
+CUTOFF = datetime(2027, 1, 1, 6, 0, tzinfo=timezone.utc)
+
+
+def decide(created=None, signed_up=None, ended=None):
+    return catalog.founder_decision(
+        user_created_at=created, signed_up_at=signed_up, paid_subscription_ended_at=ended)
+
+
+def test_the_cutoff_is_1159pm_central_on_december_31():
+    from zoneinfo import ZoneInfo
+
+    assert catalog.FOUNDER_CUTOFF == CUTOFF
+    # The website's own constant: Date.UTC(2027, 0, 1, 6, 0, 0).
+    assert int(catalog.FOUNDER_CUTOFF.timestamp() * 1000) == 1798783200000
+    last = (catalog.FOUNDER_CUTOFF - timedelta(minutes=1)).astimezone(ZoneInfo("America/Chicago"))
+    assert last.strftime("%A %Y-%m-%d %H:%M") == "Thursday 2026-12-31 23:59"
+
+
+def test_the_cutoff_is_not_a_setting(monkeypatch):
+    from app.config import Settings
+
+    assert not [f for f in Settings.model_fields if "cutoff" in f or "founder" in f and "coupon" not in f]
+    monkeypatch.setenv("FOUNDER_CUTOFF_UTC", "2030-01-01T00:00:00Z")
+    Settings()  # a leftover variable is ignored, not honoured
+    assert decide(signed_up=datetime(2028, 1, 1, tzinfo=timezone.utc)) is False
+
+
+def test_founder_rule():
+    before, after = CUTOFF - timedelta(microseconds=1), CUTOFF
+    # The account's own creation time decides; strictly before counts.
+    assert decide(signed_up=before) is True
+    assert decide(signed_up=after) is False
+    # Signed up in time, first seen by the API later.
+    assert decide(created=after + timedelta(days=9), signed_up=before) is True
+    # Our own row proves an account existed by then, and nothing more.
+    assert decide(created=before) is True
+    assert decide(created=after) is None
+    assert decide() is None
+    assert decide(created=after, signed_up=after) is False
+    assert decide(created=datetime(2026, 12, 1)) is True  # naive reads as UTC
+    # A paid subscription that ended beats everything.
+    assert decide(created=before, signed_up=before, ended=before) is False
 
 
 # ---------------------------------------------------------------------------
@@ -132,10 +170,37 @@ def test_beta_grant_without_a_period_keeps_its_status(settings):
 # Routes
 # ---------------------------------------------------------------------------
 
+SUB = "11111111-2222-4333-8444-555555555555"  # synthetic
+
+
+def _obj(d):
+    # stripe-python 15+ objects are not dicts: .get() raises on them.
+    return stripe.Subscription.construct_from(dict(d), "sk_test_dummy")
+
+
+class FakePool:
+    """Cognito ListUsers over synthetic accounts, honouring the sub filter."""
+
+    def __init__(self, accounts, error=None):
+        self.accounts, self.error, self.requests = accounts, error, []
+
+    def list_users(self, **kw):
+        self.requests.append(kw)
+        if self.error:
+            raise self.error
+        assert kw["Filter"].startswith('sub = "') and kw["Filter"].endswith('"')
+        wanted = kw["Filter"][len('sub = "'):-1]
+        return {"Users": [
+            {"Username": "x", "UserCreateDate": at, "Attributes": [{"Name": "sub", "Value": sub}]}
+            for sub, at in self.accounts.items() if sub == wanted]}
+
+
 class World:
     """An app with the billing and webhook routers over in-memory SQLite."""
 
-    def __init__(self, monkeypatch, settings, user_created_at=NOW):
+    sub = SUB
+
+    def __init__(self, monkeypatch, settings, user_created_at=NOW, cognito_created_at=None):
         self.engine = create_async_engine("sqlite+aiosqlite://")
         self.maker = async_sessionmaker(self.engine, expire_on_commit=False)
         self.run(self._create())
@@ -174,12 +239,37 @@ class World:
         monkeypatch.setattr(svc_module.stripe.checkout.Session, "create", staticmethod(session_create))
         monkeypatch.setattr(svc_module.stripe.billing_portal.Session, "create", staticmethod(portal_create))
         monkeypatch.setattr(stripe_service, "settings", settings)
-        # Stripe's own view of the customer: no live subscriptions and no
-        # open checkouts unless a test says otherwise.
-        self.stripe_live = []
         self.expired = []
-        monkeypatch.setattr(stripe_service, "live_subscription_ids", lambda cid: list(self.stripe_live))
         monkeypatch.setattr(stripe_service, "expire_open_checkouts", lambda cid: self.expired.append(cid) or 0)
+
+        # Stripe's own record, as the real SDK's objects: subscriptions by id,
+        # and the ids that have a paid invoice.
+        self.stripe_subs = {}
+        self.paid = set()
+
+        def sub_list(customer, status, limit):
+            assert status == "all"
+            subs = [_obj(d) for d in self.stripe_subs.values() if d["customer"] == customer]
+            return SimpleNamespace(auto_paging_iter=lambda: iter(subs))
+
+        def sub_retrieve(sid):
+            if sid not in self.stripe_subs:
+                raise stripe.InvalidRequestError("No such subscription", "id", code="resource_missing")
+            return _obj(self.stripe_subs[sid])
+
+        def invoice_list(subscription, status, limit):
+            assert status == "paid"
+            data = [{"id": "in_1", "total": 749}] if subscription in self.paid else []
+            return stripe.ListObject.construct_from({"object": "list", "data": data}, "sk_test_dummy")
+
+        monkeypatch.setattr(svc_module.stripe.Subscription, "list", staticmethod(sub_list))
+        monkeypatch.setattr(svc_module.stripe.Subscription, "retrieve", staticmethod(sub_retrieve))
+        monkeypatch.setattr(svc_module.stripe.Invoice, "list", staticmethod(invoice_list))
+
+        # Cognito: a synthetic pool holding this one account.
+        self.pool = FakePool({self.sub: cognito_created_at} if cognito_created_at else {})
+        monkeypatch.setattr(cognito_accounts, "_lookup_client", lambda: self.pool)
+        monkeypatch.setattr(founder_module, "_reads_wait_until", 0.0)
 
     def run(self, coro):
         return asyncio.run(coro)
@@ -190,7 +280,7 @@ class World:
 
     async def _user(self, created_at):
         async with self.maker() as session:
-            user = User(cognito_id="c1", email="a@example.com", role="subscriber", created_at=created_at)
+            user = User(cognito_id=SUB, email="a@example.com", role="subscriber", created_at=created_at)
             session.add(user)
             await session.flush()
             session.add(Subscription(user_id=user.id, plan="premium", status="active"))
@@ -202,6 +292,12 @@ class World:
             async with self.maker() as session:
                 return (await session.execute(select(Subscription))).scalar_one()
         return self.run(_row())
+
+    def user_row(self):
+        async def _u():
+            async with self.maker() as session:
+                return (await session.execute(select(User).where(User.id == self.user.id))).scalar_one()
+        return self.run(_u())
 
     def set_row(self, **kw):
         async def _set():
@@ -216,6 +312,9 @@ class World:
 @pytest.fixture
 def world(monkeypatch, settings):
     return World(monkeypatch, settings)
+
+
+LATE = datetime(2027, 1, 8, tzinfo=timezone.utc)  # signed up after the close
 
 
 def checkout_params(world):
@@ -255,8 +354,7 @@ def test_founder_gets_the_coupon_server_side_and_no_promo_codes(world):
 
 
 def test_non_founder_pays_full_price_and_may_use_promo_codes(monkeypatch, settings):
-    monkeypatch.setattr(settings, "founder_cutoff_utc", "2026-12-07T00:00:00Z")
-    w = World(monkeypatch, settings, user_created_at=datetime(2026, 12, 8, tzinfo=timezone.utc))
+    w = World(monkeypatch, settings, user_created_at=LATE, cognito_created_at=LATE)
     w.client.post("/billing/create-checkout-session", json={"plan": "pro_monthly"})
     p = checkout_params(w)
     assert "discounts" not in p
@@ -311,11 +409,16 @@ def test_subscription_read_carries_entitlements(world):
 # Webhooks
 # ---------------------------------------------------------------------------
 
+DAY = 86400
+T0 = int(datetime(2027, 2, 1, tzinfo=timezone.utc).timestamp())
+
+
 def stripe_sub(status="active", price="price_pro_m", sid="sub_1", customer="cus_1", end=None,
-               end_on_item=False, trial_end=None, user_id=None):
+               end_on_item=False, trial_end=None, user_id=None, created=None, ended_at=None):
     end = end or int((datetime.now(timezone.utc) + timedelta(days=30)).timestamp())
     item = {"price": {"id": price}}
     obj = {"id": sid, "customer": customer, "status": status, "trial_end": trial_end,
+           "created": created or T0, "ended_at": ended_at or (T0 + 60 * DAY if status == "canceled" else None),
            "metadata": {"user_id": user_id} if user_id else {}, "items": {"data": [item]}}
     if end_on_item:
         item["current_period_end"] = end  # API 2025-03-31 and later
@@ -325,8 +428,13 @@ def stripe_sub(status="active", price="price_pro_m", sid="sub_1", customer="cus_
 
 
 def post_event(world, monkeypatch, event, current):
+    """Deliver `event` while Stripe itself says `current`."""
+    event = stripe.Event.construct_from(event, "sk_test_dummy")  # what the SDK really returns
     monkeypatch.setattr(stripe_service, "verify_webhook_signature", lambda payload, signature: event)
-    monkeypatch.setattr(stripe_service, "retrieve_subscription", lambda sid: current)
+    if current is not None:
+        world.stripe_subs[current["id"]] = current
+        if current["status"] in ("active", "past_due"):
+            world.paid.add(current["id"])
     return world.client.post("/webhooks/stripe", content=b"{}", headers={"Stripe-Signature": "t=1,v1=x"})
 
 
@@ -353,7 +461,7 @@ def test_replay_is_idempotent_and_period_end_reads_from_items(world, monkeypatch
     second = world.row()
     utc = lambda d: d.replace(tzinfo=timezone.utc) if d.tzinfo is None else d  # SQLite drops the zone
     assert (first.plan, utc(first.current_period_end)) == (second.plan, utc(second.current_period_end)) == (
-        "tennis_monthly", subscription_period_end(current))
+        "tennis_monthly", period_end(current))
 
 
 def test_cancellation_returns_the_user_to_free(world, monkeypatch):
@@ -363,51 +471,6 @@ def test_cancellation_returns_the_user_to_free(world, monkeypatch):
     assert post_event(world, monkeypatch, event, stripe_sub(status="canceled")).status_code == 200
     row = world.row()
     assert (row.plan, row.status) == ("free", "canceled") and row.entitlements == frozenset()
-
-
-def _subscribe_cancel_resubscribe(w, monkeypatch, plan="pro_monthly", price="price_pro_m"):
-    """Check out, activate, cancel, then check out again, all through the
-    real routes and webhook handler. Returns (first, second) checkout params."""
-    assert w.client.post("/billing/create-checkout-session", json={"plan": plan}).status_code == 200
-    first = checkout_params(w)
-    done = {"id": "evt_c1", "type": "checkout.session.completed",
-            "data": {"object": {"id": "cs_1", "mode": "subscription", "subscription": "sub_1",
-                                "customer": "cus_1", "client_reference_id": str(w.user.id)}}}
-    assert post_event(w, monkeypatch, done, stripe_sub(price=price)).status_code == 200
-    assert w.row().plan == plan
-    gone = {"id": "evt_c2", "type": "customer.subscription.deleted",
-            "data": {"object": {"id": "sub_1", "customer": "cus_1"}}}
-    assert post_event(w, monkeypatch, gone, stripe_sub(status="canceled", price=price)).status_code == 200
-    assert (w.row().plan, w.row().status) == ("free", "canceled")
-    r = w.client.post("/billing/create-checkout-session", json={"plan": plan})
-    assert r.status_code == 200, r.text
-    return first, checkout_params(w)
-
-
-def test_founder_keeps_50_percent_after_cancel_and_resubscribe(monkeypatch, settings):
-    # Doyle, 2026-11-14: "a founder should keep the 50% even if they cancel".
-    # Founder status belongs to the user (signed up before the cutoff), not to
-    # the subscription, so it survives a cancellation and comes back at checkout.
-    monkeypatch.setattr(settings, "founder_cutoff_utc", "2026-12-07T00:00:00Z")
-    w = World(monkeypatch, settings, user_created_at=datetime(2026, 11, 10, tzinfo=timezone.utc))
-    first, second = _subscribe_cancel_resubscribe(w, monkeypatch)
-    assert first["discounts"] == second["discounts"] == [{"coupon": "FOUNDER50"}]
-    assert "allow_promotion_codes" not in second
-    # Same Stripe customer: no second customer is created on the way back.
-    assert second["customer"] == "cus_1"
-    assert [c for c in w.calls if c[0] == "customer"] == [("customer", "a@example.com", str(w.user.id))]
-    # Lapsed, the user still reads as a founder.
-    ent = w.client.get("/billing/entitlements").json()
-    assert ent["founder"] is True and ent["paid"] is False
-
-
-def test_non_founder_still_pays_full_price_after_cancel_and_resubscribe(monkeypatch, settings):
-    monkeypatch.setattr(settings, "founder_cutoff_utc", "2026-12-07T00:00:00Z")
-    w = World(monkeypatch, settings, user_created_at=datetime(2026, 12, 8, tzinfo=timezone.utc))
-    first, second = _subscribe_cancel_resubscribe(w, monkeypatch)
-    assert "discounts" not in first and "discounts" not in second
-    assert second["allow_promotion_codes"] is True
-    assert w.client.get("/billing/entitlements").json()["founder"] is False
 
 
 def test_payment_failure_marks_past_due_and_locks(world, monkeypatch):
@@ -456,11 +519,19 @@ def test_every_stripe_status_maps_to_an_internal_one():
 
 
 def test_signup_auto_premium_flag(monkeypatch, settings):
-    import inspect
-    from app import dependencies
-    src = inspect.getsource(dependencies.get_current_user_with_db)
-    assert 'plan="premium" if get_settings().beta_auto_premium else "free"' in src
-    assert settings.beta_auto_premium is True  # unchanged until paid launch
+    from app.config import Settings
+    from app.dependencies import get_current_user_with_db as first_login
+
+    assert Settings.model_fields["beta_auto_premium"].default is True  # until paid launch
+    w = World(monkeypatch, settings)
+
+    async def plan_for(sub):
+        async with w.maker() as db:
+            user = await first_login({"sub": sub, "email": f"{sub}@example.com"}, db)
+            return (await db.execute(select(Subscription).where(Subscription.user_id == user.id))).scalar_one().plan
+    assert w.run(plan_for("s-beta")) == "premium"
+    monkeypatch.setattr(settings, "beta_auto_premium", False)
+    assert w.run(plan_for("s-launch")) == "free"
 
 
 # ---------------------------------------------------------------------------
@@ -500,7 +571,7 @@ def test_the_409_holds_for_past_due_and_for_what_stripe_says(world):
     assert r.status_code == 409
     # The row says nothing is live (lagged or overwritten); Stripe says sub_7 is.
     world.set_row(stripe_subscription_id=None, plan="premium", status="active")
-    world.stripe_live = ["sub_7"]
+    world.stripe_subs["sub_7"] = stripe_sub(sid="sub_7")
     assert world.client.post("/billing/create-checkout-session", json={"plan": "pro_monthly"}).status_code == 409
     assert not [c for c in world.calls if c[0] == "checkout"]
 
@@ -524,21 +595,13 @@ def test_coupon_cannot_overwrite_a_paying_row(world):
     assert (row.plan, row.status) == ("bundle_annual", "active")
 
 
-def test_malformed_founder_cutoff_fails_at_settings_load():
-    from app.config import Settings
-    with pytest.raises(Exception):
-        Settings(founder_cutoff_utc="next tuesday")
-    assert Settings(founder_cutoff_utc=" 2026-12-07T00:00:00Z ").founder_cutoff_utc == "2026-12-07T00:00:00Z"
-
-
 def test_paid_launch_refuses_a_fail_open_configuration():
     from app.config import Settings
     with pytest.raises(Exception) as e:
         Settings(paid_launch=True)
-    for name in ("FOUNDER_CUTOFF_UTC", "STRIPE_FOUNDER_COUPON_ID", "BETA_AUTO_PREMIUM=false"):
+    for name in ("STRIPE_FOUNDER_COUPON_ID", "BETA_AUTO_PREMIUM=false"):
         assert name in str(e.value)
-    ok = Settings(paid_launch=True, founder_cutoff_utc="2026-12-07T00:00:00Z",
-                  stripe_founder_coupon_id="FOUNDER50", beta_auto_premium=False)
+    ok = Settings(paid_launch=True, stripe_founder_coupon_id="FOUNDER50", beta_auto_premium=False)
     assert ok.paid_launch is True
 
 

@@ -638,7 +638,7 @@ def test_missing_page_views_table_is_skipped_not_a_failure(env):
 # from stripe-python 15 they have no .get().
 
 from app.services.stripe_fields import field, period_end  # noqa: E402
-from app.services.stripe_service import stripe_service  # noqa: E402
+from app.services.stripe_service import WebhookUnmatched, stripe_service  # noqa: E402
 
 
 STRIPE_MAJOR = int(stripe.VERSION.split(".")[0])
@@ -688,7 +688,7 @@ def _sub_row(env, uid):
 
 def test_checkout_completed_on_current_stripe_objects(env, monkeypatch):
     uid = _website_user(env)
-    monkeypatch.setattr(stripe_service, "_price_to_plan", lambda price: "pro_monthly")
+    monkeypatch.setattr(stripe_service.settings, "stripe_pro_monthly_price_id", "price_m")
     env.stripe_subs["sub_w"] = {
         "id": "sub_w", "customer": "cus_w", "status": "active", "cancel_at_period_end": False,
         "items": {"object": "list", "data": [
@@ -697,7 +697,7 @@ def test_checkout_completed_on_current_stripe_objects(env, monkeypatch):
     session = stripe.checkout.Session.construct_from(
         {"id": "cs_1", "customer": "cus_w", "subscription": "sub_w", "mode": "subscription"},
         "sk_test_dummy")
-    env.run(lambda db: stripe_service.handle_checkout_completed(_event("checkout.session.completed", session), db))
+    env.run(lambda db: stripe_service.handle_event(_event("checkout.session.completed", session), db))
     row = _sub_row(env, uid)
     assert row.stripe_subscription_id == "sub_w" and row.plan == "pro_monthly" and row.status == "active"
     end = row.current_period_end if row.current_period_end.tzinfo else row.current_period_end.replace(tzinfo=timezone.utc)
@@ -707,19 +707,20 @@ def test_checkout_completed_on_current_stripe_objects(env, monkeypatch):
 
 def test_subscription_updated_on_current_stripe_objects(env, monkeypatch):
     uid = _website_user(env)
-    monkeypatch.setattr(stripe_service, "_price_to_plan", lambda price: "pro_weekly")
+    monkeypatch.setattr(stripe_service.settings, "stripe_weekly_price_id", "price_w")
 
     async def link(db):
         await db.execute(update(Subscription).where(Subscription.user_id == uid).values(
             stripe_subscription_id="sub_w"))
         await db.commit()
     env.run(link)
-    obj = stripe.Subscription.construct_from({
+    env.stripe_subs["sub_w"] = {  # the handler re-reads it from Stripe
         "id": "sub_w", "customer": "cus_w", "status": "past_due", "trial_end": 1790000000,
         "items": {"object": "list", "data": [
             {"id": "si_1", "price": {"id": "price_w"}, "current_period_end": 1800000000}]},
-    }, "sk_test_dummy")
-    env.run(lambda db: stripe_service.handle_subscription_updated(_event("customer.subscription.updated", obj), db))
+    }
+    obj = stripe.Subscription.construct_from(env.stripe_subs["sub_w"], "sk_test_dummy")
+    env.run(lambda db: stripe_service.handle_event(_event("customer.subscription.updated", obj), db))
     row = _sub_row(env, uid)
     assert row.plan == "pro_weekly" and row.status == "past_due" and row.trial_ends_at is not None
 
@@ -742,7 +743,7 @@ def test_checkout_after_deletion_cancels_immediately(env):
     session = stripe.checkout.Session.construct_from(
         {"id": "cs_2", "customer": "cus_1", "subscription": "sub_late", "mode": "subscription"},
         "sk_test_dummy")
-    env.run(lambda db: stripe_service.handle_checkout_completed(_event("checkout.session.completed", session), db))
+    env.run(lambda db: stripe_service.handle_event(_event("checkout.session.completed", session), db))
     assert env.calls["cancel"] == ["sub_late"]
     assert _user(env, "sub-a") is None  # no row is re-created
 
@@ -758,13 +759,13 @@ def test_subscription_update_after_deletion(env):
         }, "sk_test_dummy"))
 
     # The event our own cancel_at_period_end fires: left to end at period end.
-    env.run(lambda db: stripe_service.handle_subscription_updated(update_event("active", True), db))
+    env.run(lambda db: stripe_service.handle_event(update_event("active", True), db))
     assert env.calls["cancel"] == []
     # Already over: nothing to do.
-    env.run(lambda db: stripe_service.handle_subscription_updated(update_event("canceled", False), db))
+    env.run(lambda db: stripe_service.handle_event(update_event("canceled", False), db))
     assert env.calls["cancel"] == []
     # Billing again and not set to end (reactivated): cancelled now.
-    env.run(lambda db: stripe_service.handle_subscription_updated(update_event("active", False), db))
+    env.run(lambda db: stripe_service.handle_event(update_event("active", False), db))
     assert env.calls["cancel"] == ["sub_active_1"]
 
 
@@ -772,7 +773,8 @@ def test_webhook_for_an_unknown_customer_does_nothing(env):
     session = stripe.checkout.Session.construct_from(
         {"id": "cs_3", "customer": "cus_nobody", "subscription": "sub_x", "mode": "subscription"},
         "sk_test_dummy")
-    env.run(lambda db: stripe_service.handle_checkout_completed(_event("checkout.session.completed", session), db))
+    with pytest.raises(WebhookUnmatched):  # acknowledged by the route, with an ALERT
+        env.run(lambda db: stripe_service.handle_event(_event("checkout.session.completed", session), db))
     assert env.calls["cancel"] == [] and env.calls["retrieve"] == []
 
 
@@ -878,13 +880,14 @@ def test_late_cancel_that_works_answers_200(env, monkeypatch):
     assert r.status_code == 200 and env.calls["cancel"] == ["sub_late"]
 
 
-def test_other_webhook_errors_still_answer_200(env, monkeypatch):
-    """Unchanged behaviour for every other failure: logged, 200, no retry."""
+def test_other_webhook_errors_answer_500_so_stripe_retries(env, monkeypatch):
+    """Every other failure used to be acknowledged with a 200, which dropped a
+    paid upgrade for good. Handlers are safe to repeat, so ask for a retry."""
     async def boom(event, db):
         raise RuntimeError("unrelated bug")
-    monkeypatch.setattr(stripe_service, "handle_checkout_completed", boom)
+    monkeypatch.setattr(stripe_service, "handle_event", boom)
     r = _post_webhook(env, monkeypatch, _late_checkout_event())
-    assert r.status_code == 200
+    assert r.status_code == 500
 
 
 # --- migration 009 on a database that ran the earlier 001 --------------------
@@ -956,3 +959,105 @@ def test_first_login_writes_the_beta_default_plan(env):
         user = (await db.execute(select(User).where(User.cognito_id == "sub-new"))).scalar_one()
         return (await db.execute(select(Subscription).where(Subscription.user_id == user.id))).scalar_one().plan
     assert env.run(plan) == "premium"
+
+
+# --- billing fixes carried from the security audit (PR #40) ------------------
+
+
+def _coupon(env, code="LIMITED", max_uses=1):
+    async def seed(db):
+        db.add(Coupon(code=code, plan="premium", trial_days=7, max_uses=max_uses, current_uses=0))
+        await db.commit()
+    env.run(seed)
+
+
+def _sqlite_path(env):
+    url = str(env.engine.url)
+    if not url.startswith("sqlite"):
+        pytest.skip("simulates the race with a second sqlite3 connection")
+    return url.split("///", 1)[1]
+
+
+def test_coupon_cap_holds_when_another_redemption_lands_after_the_check(env, monkeypatch):
+    import sqlite3
+
+    from app.routers import billing
+
+    _coupon(env)
+    env.client.post("/devices", json=reg(TOKEN_A), headers=auth("sub-b"))
+    path = _sqlite_path(env)
+    real_select = billing.select
+
+    def racing_select(*args):
+        # The cap check has passed; another user's redemption commits now.
+        if args and args[0] is CouponRedemption:
+            with sqlite3.connect(path) as conn:
+                conn.execute("UPDATE coupons SET current_uses = 1 WHERE code = 'LIMITED'")
+        return real_select(*args)
+
+    monkeypatch.setattr(billing, "select", racing_select)
+    r = env.client.post("/billing/redeem-coupon", json={"code": "limited"}, headers=auth("sub-b"))
+    assert r.status_code == 400 and "maximum uses" in r.json()["detail"]
+
+    async def uses(db):
+        coupon = (await db.execute(select(Coupon).where(Coupon.code == "LIMITED"))).scalar_one()
+        n = (await db.execute(select(func.count()).select_from(CouponRedemption))).scalar_one()
+        return coupon.current_uses, n
+    assert env.run(uses) == (1, 0)
+
+
+def test_coupon_cap_still_allows_redemptions_under_the_cap(env):
+    _coupon(env, max_uses=2)
+    for sub in ("sub-b", "sub-c"):
+        env.client.post("/devices", json=reg(TOKEN_A), headers=auth(sub))
+        r = env.client.post("/billing/redeem-coupon", json={"code": "LIMITED"}, headers=auth(sub))
+        assert r.status_code == 200
+    env.client.post("/devices", json=reg(TOKEN_A), headers=auth("sub-d"))
+    r = env.client.post("/billing/redeem-coupon", json={"code": "LIMITED"}, headers=auth("sub-d"))
+    assert r.status_code == 400
+
+
+def test_same_user_concurrent_coupon_redemption_is_400_not_500(env, monkeypatch):
+    import sqlite3
+
+    from app.routers import billing
+
+    _coupon(env, max_uses=None)
+    env.client.post("/devices", json=reg(TOKEN_A), headers=auth("sub-b"))
+    user = _user(env, "sub-b")
+    path = _sqlite_path(env)
+    real_select = billing.select
+    fired = []
+
+    def racing_select(*args):
+        # The duplicate check is about to run; the same user's other request
+        # writes its redemption first.
+        if args and args[0] is CouponRedemption and not fired:
+            fired.append(1)
+            with sqlite3.connect(path) as conn:
+                conn.execute(
+                    "INSERT INTO coupon_redemptions (id, user_id, coupon_code, redeemed_at) "
+                    "VALUES (?, ?, 'LIMITED', CURRENT_TIMESTAMP)",
+                    (uuid.uuid4().hex, user.id.hex),
+                )
+            return real_select(*args).where(CouponRedemption.coupon_code == "__none__")
+        return real_select(*args)
+
+    monkeypatch.setattr(billing, "select", racing_select)
+    r = env.client.post("/billing/redeem-coupon", json={"code": "LIMITED"}, headers=auth("sub-b"))
+    assert r.status_code == 400 and "already redeemed" in r.json()["detail"]
+
+
+def test_oversized_webhook_body_is_refused_before_signature_check(env, monkeypatch):
+    called = []
+    monkeypatch.setattr(stripe_service, "verify_webhook_signature",
+                        lambda payload, signature: called.append(len(payload)))
+    big = b"x" * (256 * 1024 + 1)
+    r = env.client.post("/webhooks/stripe", content=big, headers={"Stripe-Signature": "t=1,v1=00"})
+    assert r.status_code == 413 and called == []
+
+    def chunks():
+        for _ in range(5):
+            yield b"y" * (64 * 1024)
+    r = env.client.post("/webhooks/stripe", content=chunks(), headers={"Stripe-Signature": "t=1,v1=00"})
+    assert r.status_code == 413 and called == []

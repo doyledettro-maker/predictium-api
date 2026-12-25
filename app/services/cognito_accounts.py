@@ -21,8 +21,14 @@ compared in memory only and are never logged or returned.
 Cognito's ListUsers filter cannot match on creation date, so this pages
 through the pool (60 users a page) and filters here. Needs
 `cognito-idp:ListUsers` on the user pool's ARN.
+
+The same permission answers one more question, for billing: when was THIS
+account created (`account_created_at`)? Founder pricing depends on it, and
+the same gap applies: the `users` row can be weeks younger than the account.
 """
 import logging
+import re
+import threading
 from collections.abc import Callable, Iterable
 from datetime import UTC, date, datetime
 from typing import Any
@@ -43,6 +49,11 @@ MAX_PAGES = 500  # 30,000 accounts; a guard against a token that never ends
 
 class AccountsUnavailable(Exception):
     """The user pool could not be read in full; the caller falls back."""
+
+
+class AccountNotFound(AccountsUnavailable):
+    """The pool answered but does not list this account. ListUsers is
+    eventually consistent, so a minutes-old account can read this way."""
 
 
 def parse_exclusions(raw: str) -> tuple[frozenset[str], frozenset[str]]:
@@ -157,3 +168,72 @@ def load_new_account_days(
         logger.warning("New account count unavailable (%s)", type(e).__name__)
         raise AccountsUnavailable(type(e).__name__) from e
     return new_account_days(users, settings.signup_exclude_emails)
+
+
+# A Cognito sub is a UUID. Nothing else is ever put into a filter string.
+_SUB = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+LOOKUP_MAX_PAGES = 10  # a filtered listing may still answer with empty pages
+
+_lookup_lock = threading.Lock()
+_lookup_client_cached: Any = None
+
+
+def _lookup_client() -> Any:
+    """A shared client with short timeouts: a person is waiting on this one."""
+    global _lookup_client_cached
+    with _lookup_lock:
+        if _lookup_client_cached is None:
+            _lookup_client_cached = boto3.client(
+                "cognito-idp",
+                region_name=get_settings().cognito_region,
+                config=Config(
+                    connect_timeout=2,
+                    read_timeout=3,
+                    retries={"max_attempts": 2, "mode": "standard"},
+                ),
+            )
+        return _lookup_client_cached
+
+
+def _sub_of(user: dict[str, Any]) -> str | None:
+    for attr in user.get("Attributes") or []:
+        if attr.get("Name") == "sub":
+            return attr.get("Value")
+    return None
+
+
+def account_created_at(sub: str) -> datetime:
+    """When the account with exactly this sub was created (UTC).
+
+    Works for email and Google accounts alike. Raises AccountsUnavailable (or
+    AccountNotFound) rather than ever guessing: a page that does not hold this
+    exact sub is not an answer. Blocking; call it in a thread.
+    """
+    if not isinstance(sub, str) or not _SUB.fullmatch(sub):
+        logger.warning("Account creation lookup refused: the sub is not a UUID")
+        raise AccountsUnavailable("not a Cognito sub")
+    kwargs: dict[str, Any] = {
+        "UserPoolId": get_settings().cognito_user_pool_id,
+        "Filter": f'sub = "{sub}"',
+        "AttributesToGet": ["sub"],
+        "Limit": PAGE_LIMIT,
+    }
+    try:
+        client = _lookup_client()
+        for _ in range(LOOKUP_MAX_PAGES):
+            page = client.list_users(**kwargs)
+            for user in page.get("Users") or []:
+                created = user.get("UserCreateDate")
+                if _sub_of(user) == sub and isinstance(created, datetime):
+                    return (created if created.tzinfo else created.replace(tzinfo=UTC)).astimezone(UTC)
+            token = page.get("PaginationToken")
+            if not token:
+                raise AccountNotFound("not listed")
+            kwargs["PaginationToken"] = token
+        raise AccountsUnavailable("lookup did not end")
+    except AccountsUnavailable as e:
+        logger.warning("Account creation time unavailable (%s)", e)
+        raise
+    except Exception as e:
+        logger.warning("Account creation time unavailable (%s)", type(e).__name__)
+        raise AccountsUnavailable(type(e).__name__) from e

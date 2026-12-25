@@ -6,16 +6,19 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.billing_catalog import PLANS, PRODUCTS, is_founder, price_id_for
+from app.billing_catalog import PLANS, PRODUCTS, price_id_for
 from app.config import get_settings
 from app.db.database import get_db
 from app.dependencies import get_current_user_with_db, get_subscription
 from app.models.coupon import Coupon, CouponRedemption
 from app.models.subscription import Subscription
 from app.models.user import User
+from app.services.cognito_accounts import AccountsUnavailable
+from app.services.founder import founder_or_unknown, is_founder
 from app.services.stripe_service import stripe_service
 
 logger = logging.getLogger(__name__)
@@ -37,7 +40,9 @@ class SubscriptionResponse(BaseModel):
     # Added 2026-11-13 (paid launch). `entitlements` are products ("pro",
     # "tennis"), never plan names, so the frontend gates on what was bought.
     entitlements: List[str] = []
-    founder: bool = False
+    # True: founder pricing applies. False: it does not. Null: we could not
+    # tell just now; say so or say nothing, never "you are not a founder".
+    founder: Optional[bool] = None
     interval: Optional[str] = None
 
 
@@ -49,7 +54,7 @@ class EntitlementsResponse(BaseModel):
     paid: bool
     plan: str
     status: str
-    founder: bool
+    founder: Optional[bool]  # null means unknown right now, never "no"
     current_period_end: Optional[datetime] = None
 
 
@@ -93,6 +98,10 @@ class PortalSessionResponse(BaseModel):
 
 
 ALREADY_SUBSCRIBED = "You already have a subscription. Change plans from Manage Subscription."
+FOUNDER_UNKNOWN = (
+    "We couldn't confirm your founder pricing just now, so we haven't started a checkout. "
+    "Please try again in a minute."
+)
 
 
 def _interval(plan: str) -> Optional[str]:
@@ -103,6 +112,7 @@ def _interval(plan: str) -> Optional[str]:
 async def get_user_subscription(
     subscription: Subscription = Depends(get_subscription),
     user: User = Depends(get_current_user_with_db),
+    db: AsyncSession = Depends(get_db),
 ) -> Dict[str, Any]:
     """
     Get the current user's subscription status.
@@ -121,7 +131,7 @@ async def get_user_subscription(
         "current_period_end": subscription.current_period_end,
         "stripe_customer_id": subscription.stripe_customer_id,
         "entitlements": sorted(subscription.entitlements),
-        "founder": is_founder(user.created_at, settings),
+        "founder": await founder_or_unknown(db, user.id),
         "interval": _interval(subscription.plan),
     }
 
@@ -146,7 +156,7 @@ async def get_entitlements(
         "paid": bool(products),
         "plan": subscription.plan if subscription else "free",
         "status": subscription.status if subscription else "none",
-        "founder": is_founder(user.created_at, settings),
+        "founder": await founder_or_unknown(db, user.id),
         "current_period_end": subscription.current_period_end if subscription else None,
     }
 
@@ -244,6 +254,9 @@ async def redeem_coupon(
     subscription.plan = coupon.plan
     subscription.status = "trialing"
     subscription.trial_ends_at = trial_ends_at
+    # Only an ended subscription gets here. Left on the row, its id beside
+    # "trialing" would read as a live one and block checkout for good.
+    subscription.stripe_subscription_id = None
     
     # Record redemption
     redemption = CouponRedemption(
@@ -252,11 +265,35 @@ async def redeem_coupon(
     )
     db.add(redemption)
     
-    # Increment coupon uses
-    coupon.current_uses += 1
-    
-    await db.commit()
-    
+    # Increment coupon uses in one conditional UPDATE, so concurrent
+    # redemptions cannot go past max_uses (the check above reads a value that
+    # another request may have changed since).
+    try:
+        claimed = await db.execute(
+            update(Coupon)
+            .where(
+                Coupon.code == code,
+                or_(Coupon.max_uses.is_(None), Coupon.max_uses == 0, Coupon.current_uses < Coupon.max_uses),
+            )
+            .values(current_uses=Coupon.current_uses + 1)
+            .execution_options(synchronize_session=False)
+        )
+        if claimed.rowcount != 1:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This coupon has reached its maximum uses",
+            )
+        await db.commit()
+    except IntegrityError:
+        # The (user_id, coupon_code) unique index caught a concurrent second
+        # redemption by the same user.
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You have already redeemed this coupon",
+        )
+
     return {
         "success": True,
         "message": f"Coupon applied! You now have {coupon.trial_days} days of {coupon.plan.title()} access.",
@@ -283,7 +320,9 @@ async def create_checkout_session(
         HTTPException(409): the user already holds a paid subscription
             (plan changes go through the customer portal, so nobody is
             billed twice).
-        HTTPException(503): the plan's price is not configured.
+        HTTPException(503): the plan's price is not configured, or we cannot
+            tell right now whether founder pricing applies. Safe to retry;
+            nothing was charged and no checkout was opened.
     """
     if request.plan not in PLANS:
         raise HTTPException(
@@ -309,22 +348,38 @@ async def create_checkout_session(
         # is still billed, so a second checkout would charge twice.
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=ALREADY_SUBSCRIBED)
 
+    if subscription.stripe_customer_id and await stripe_service.has_live_subscription(
+        db, user.id, subscription.stripe_customer_id
+    ):
+        # Our row can lag a webhook or have been overwritten; Stripe cannot.
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=ALREADY_SUBSCRIBED)
+
+    # After the check above, which records a subscription that has ended.
+    try:
+        founder = await is_founder(db, user.id)
+    except AccountsUnavailable:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=FOUNDER_UNKNOWN,
+            headers={"Retry-After": "30"},
+        )
+    if founder and not settings.stripe_founder_coupon_id:
+        logger.error("ALERT founder checkout refused: STRIPE_FOUNDER_COUPON_ID is not set")
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=FOUNDER_UNKNOWN)
+
     if not subscription.stripe_customer_id:
         subscription.stripe_customer_id = await stripe_service.create_customer(
             email=user.email,
             user_id=str(user.id),
         )
         await db.commit()
-    elif stripe_service.live_subscription_ids(subscription.stripe_customer_id):
-        # Our row can lag a webhook or have been overwritten; Stripe cannot.
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=ALREADY_SUBSCRIBED)
 
     url = await stripe_service.create_checkout_session(
         customer_id=subscription.stripe_customer_id,
         price_id=price_id,
         plan_id=request.plan,
         user_id=str(user.id),
-        founder=is_founder(user.created_at, settings),
+        founder=founder,
     )
     logger.info(f"Checkout created for plan={request.plan}")
     return {"url": url, "checkout_url": url}
