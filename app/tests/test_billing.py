@@ -215,7 +215,7 @@ class FakeStripe:
         self.deleted = set()  # customers that read back as deleted
         self.unknown = set()  # ids this key has never heard of: wrong mode or account
         for target, name in (
-            (stripe.Subscription, "list"), (stripe.Subscription, "retrieve"), (stripe.Subscription, "search"), (stripe.Invoice, "list"),
+            (stripe.Subscription, "list"), (stripe.Subscription, "retrieve"), (stripe.Invoice, "list"),
             (stripe.Customer, "create"), (stripe.Customer, "retrieve"),
             (stripe.checkout.Session, "create"), (stripe.checkout.Session, "list"),
             (stripe.checkout.Session, "expire"), (stripe.checkout.Session, "retrieve"),
@@ -258,11 +258,6 @@ class FakeStripe:
         if sid not in self.subs or self.subs[sid]["customer"] in self.unknown:
             raise missing("subscription")
         return _obj(self.subs[sid])
-
-    def subscription_search(self, query, limit):
-        wanted = query.removeprefix("metadata['user_id']:'").removesuffix("'")
-        return self._page([_obj(d) for d in self.subs.values()
-                           if d["customer"] not in self.unknown and d["metadata"].get("user_id") == wanted])
 
     def invoice_list(self, subscription, status, limit):
         assert status == "paid"

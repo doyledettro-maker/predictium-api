@@ -24,7 +24,7 @@ import hashlib
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, NamedTuple, Optional
+from typing import Any, Dict, List, NamedTuple, Optional, Set
 
 import stripe
 from sqlalchemy import select, update
@@ -207,15 +207,6 @@ class StripeService:
                 return []
             raise
 
-    def user_subscriptions(self, user_id: uuid.UUID) -> List[Any]:
-        """The user's subscriptions on ANY Stripe customer, by the user id in
-        their metadata. Checkout puts it there; one made by hand reaches a row
-        on a different customer only if it carries it too. Stripe's search can
-        be about a minute behind, so this adds to the listings, never
-        replaces them."""
-        page = stripe.Subscription.search(query=f"metadata['user_id']:'{uuid.UUID(str(user_id))}'", limit=100)
-        return list(page.auto_paging_iter())
-
     def customer_exists(self, customer_id: str) -> bool:
         """False only when Stripe says the customer was deleted."""
         try:
@@ -232,9 +223,9 @@ class StripeService:
         invoices = stripe.Invoice.list(subscription=subscription_id, status="paid", limit=100)
         return any(_get(i, "total", 0) > 0 for i in _get(invoices, "data", []))
 
-    def lapsed_at(self, subs: List[Any]) -> Optional[datetime]:
-        """When this customer's paid subscription first ended with nothing
-        live to carry it on, or None if it never has.
+    def lapsed_at(self, subs: List[Any], theirs: Set[str]) -> Optional[datetime]:
+        """When one of the user's own paid subscriptions (`theirs`) first ended
+        with nothing live to carry it on, or None if none has.
 
         Decided from the whole list, so it does not matter which event
         arrived, or in what order. A subscription that ended while another
@@ -253,11 +244,20 @@ class StripeService:
                 and self.was_paid_for(other["id"])
             )
 
-        ended = sorted((s for s in subs if _get(s, "status") == "canceled"), key=_ended_at)
+        ended = sorted((s for s in subs if s["id"] in theirs and _get(s, "status") == "canceled"), key=_ended_at)
         for sub in ended:
             if self.was_paid_for(sub["id"]) and not any(covers(other, sub) for other in subs):
                 return _ts(_ended_at(sub))
         return None
+
+    def _one_is_missing(self, row: Subscription, subs: List[Any]) -> bool:
+        """The row opens more than the subscription it follows, that one has
+        ended, and nothing live is in sight: there was a second one."""
+        followed = [s for s in subs if s["id"] == row.stripe_subscription_id]
+        if not followed or any(_is_live(s) for s in subs):
+            return False
+        plan = plan_for_price(subscription_price_id(followed[0]), self.settings)
+        return plan is not None and plan_products(row.plan) > plan_products(plan)
 
     async def record_lapse(self, db: AsyncSession, row: Subscription, subs: List[Any]) -> None:
         """Persist the end of a paid subscription on the user: once, for good.
@@ -265,7 +265,9 @@ class StripeService:
 
         Not while they have a live subscription on another Stripe customer:
         that is a mistake somebody made by hand, they are still paying, and
-        this cannot be undone. A person looks at it first.
+        this cannot be undone. A person looks at it first. For the same
+        reason, only a subscription on the row's own customer, or the one the
+        row follows, can end it: one that names this user by mistake cannot.
         """
         elsewhere = [
             s["id"] for s in subs
@@ -277,9 +279,21 @@ class StripeService:
                 f"{row.stripe_customer_id} (user {row.user_id}). No end of founder pricing is recorded."
             )
             return
-        if not any(_get(s, "status") == "canceled" for s in subs):
+        if self._one_is_missing(row, subs):
+            logger.error(
+                f"ALERT user {row.user_id}: {row.stripe_subscription_id} ended, but the row says {row.plan}, so "
+                "they were paying for something else as well and Stripe does not show it on this customer. "
+                "Access follows what Stripe shows. No end of founder pricing is recorded; look at it by hand."
+            )
             return
-        lapsed = await asyncio.to_thread(self.lapsed_at, subs)
+        theirs = {
+            s["id"] for s in subs
+            if s["id"] == row.stripe_subscription_id
+            or _get(s, "customer") == (row.stripe_customer_id or _get(s, "customer"))
+        }
+        if not any(s["id"] in theirs and _get(s, "status") == "canceled" for s in subs):
+            return
+        lapsed = await asyncio.to_thread(self.lapsed_at, subs, theirs)
         if lapsed is None:
             return
         done = await db.execute(
@@ -326,7 +340,6 @@ class StripeService:
                 if row.has_live_stripe_subscription:
                     raise StripeRecordMissing(f"subscription {followed}") from e
 
-        subs += _unseen(await asyncio.to_thread(self.user_subscriptions, user_id), subs)
         await self.record_lapse(db, row, subs)
         try:
             self._settle(row, subs)
@@ -437,8 +450,23 @@ class StripeService:
             raise WebhookUnmatched(f"no subscription row for Stripe subscription {subscription_id}")
 
         stripe_sub = await asyncio.to_thread(self.retrieve_subscription, subscription_id)
-        customer_id = customer_id or _get(stripe_sub, "customer")
+        customer_id = _get(stripe_sub, "customer") or customer_id
         stripe_status = _get(stripe_sub, "status", "")
+        if _is_live(stripe_sub) and row.stripe_customer_id and customer_id != row.stripe_customer_id:
+            owner = await db.execute(
+                select(Subscription.user_id).where(
+                    Subscription.stripe_customer_id == customer_id, Subscription.id != row.id
+                )
+            )
+            taken = owner.first() is not None
+            logger.error(
+                f"ALERT live subscription {subscription_id} is on Stripe customer {customer_id}, but user "
+                f"{row.user_id} is {row.stripe_customer_id}. "
+                + ("That customer is another user's: ignored." if taken else "Move it by hand.")
+            )
+            if taken:
+                await db.commit()
+                return row
         own = row.stripe_subscription_id == subscription_id
 
         if own and row.status == "canceled" and stripe_status != "canceled":
@@ -447,19 +475,35 @@ class StripeService:
             return row
 
         subs = [stripe_sub]
+        plan = plan_for_price(subscription_price_id(stripe_sub), self.settings)
         settled = (
             stripe_status in GOOD_STRIPE_STATUSES
             and (own or not row.has_live_stripe_subscription)
-            and plan_for_price(subscription_price_id(stripe_sub), self.settings) == row.plan
+            and plan is not None
+            and plan_products(plan) >= plan_products(row.plan)
         )
         if not settled:
             # This event alone does not say what the user is entitled to: they
             # may have another subscription that is fine. Look at all of them.
+            # (A new payer, a renewal and an upgrade never get here.)
             for cid in {c for c in (customer_id, row.stripe_customer_id) if c}:
                 listed = await asyncio.to_thread(self.customer_subscriptions, cid)
                 subs += _unseen(listed, subs)
-            subs += _unseen(await asyncio.to_thread(self.user_subscriptions, row.user_id), subs)
-            await self.record_lapse(db, row, subs)
+            followed = row.stripe_subscription_id
+            if row.has_live_stripe_subscription and followed not in [s["id"] for s in subs]:
+                # The row follows one on another customer; see that one too.
+                try:
+                    subs.append(await asyncio.to_thread(self.retrieve_subscription, followed))
+                except stripe.InvalidRequestError as e:
+                    if not is_missing(e):
+                        raise
+                    logger.error(
+                        f"ALERT Stripe has no {followed}, which user {row.user_id}'s row says is live. "
+                        "No end of founder pricing is recorded."
+                    )
+                    followed = None
+            if followed or not row.has_live_stripe_subscription:
+                await self.record_lapse(db, row, subs)
         self._settle(row, subs)
         await db.commit()
         logger.info(
@@ -479,7 +523,9 @@ class StripeService:
         changes nothing.
 
         Someone paying for Pro and for Tennis separately holds both: the row
-        then names the bundle, which opens the same products.
+        then names the bundle, which opens the same products. If one of them
+        is on another Stripe customer by mistake, the row follows that one and
+        keeps its own customer id, so between the two we still see both.
         """
 
         def standing(sub: Any) -> tuple:
@@ -488,6 +534,7 @@ class StripeService:
                 _get(sub, "status") in GOOD_STRIPE_STATUSES,
                 plan is not None,
                 _get(sub, "status") == "past_due",
+                bool(row.stripe_customer_id) and _get(sub, "customer") != row.stripe_customer_id,
                 len(plan_products(plan)),
                 sub["id"] == row.stripe_subscription_id,
                 _get(sub, "created", 0),
@@ -514,11 +561,13 @@ class StripeService:
             row.plan = combined_plan(plan, [plan_for_price(subscription_price_id(s), self.settings) for s in paying])
             ends = [end for end in map(period_end, paying if row.plan != plan else [sub]) if end]
             row.current_period_end = min(ends, default=None)
-            # Only from a live one: an ended one may name a customer since
-            # deleted in Stripe, and we would go back to it.
-            row.stripe_customer_id = _get(sub, "customer") or row.stripe_customer_id
+            # Never replaced here: another customer is a mistake or someone
+            # else's, and a new one after a deletion is saved by checkout.
+            row.stripe_customer_id = row.stripe_customer_id or _get(sub, "customer")
         else:
-            row.plan = "free"
+            # Kept when one is missing: it opens nothing once canceled, and it
+            # is how a repeat of this event, or a checkout, knows it too.
+            row.plan = row.plan if self._one_is_missing(row, subs) else "free"
             row.current_period_end = period_end(sub)
         row.status = STATUS_MAP.get(_get(sub, "status", ""), "expired")
         row.stripe_subscription_id = sub["id"]

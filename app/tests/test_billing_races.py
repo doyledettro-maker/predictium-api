@@ -456,37 +456,180 @@ def test_pro_and_tennis_bought_separately_open_both(world, monkeypatch, caplog):
     assert world.client.get("/billing/entitlements").json()["founder"] is True
 
 
-@pytest.mark.parametrize("told", [True, False])
-def test_a_paid_subscription_on_another_customer_is_never_a_lapse(world, monkeypatch, caplog, told):  # noqa: F811
-    """Someone added Tennis by hand on a second Stripe customer. When Pro on
-    the first one ends, they are still paying: no lapse, and Tennis stays."""
+def by_hand(world, sid="sub_9", customer="cus_9", **kw):  # noqa: F811
+    """A subscription made in the Dashboard, with our user id in its metadata."""
     uid = str(world.user.id)
+    world.paid.add(sid)
+    world.stripe_subs[sid] = stripe_sub(sid=sid, customer=customer, user_id=uid, **kw)
+    return {"id": "evt", "type": "customer.subscription.updated",
+            "data": {"object": {"id": sid, "customer": customer, "metadata": {"user_id": uid}}}}
+
+
+def ends(world, sid, at):  # noqa: F811
+    world.stripe_subs[sid] = {**world.stripe_subs[sid], "status": "canceled", "ended_at": at}
+    return world.stripe_subs[sid]
+
+
+@pytest.mark.parametrize("renewals", [0, 2])
+def test_tennis_on_another_customer_keeps_founder_pricing_when_pro_ends(
+        world, monkeypatch, caplog, renewals):  # noqa: F811
+    """Pro on cus_1, and Tennis added by hand on cus_9. Pro ends: they are
+    still paying, so it is no lapse, and Tennis stays open."""
     live_row(world, sid="sub_1", plan="pro_monthly")
-    pro = stripe_sub(user_id=uid)
-    tennis = stripe_sub(sid="sub_9", price="price_ten_m", customer="cus_9", user_id=uid, created=T0 + DAY)
-    world.stripe_subs.update(sub_1=pro, sub_9=tennis)
-    world.paid |= {"sub_1", "sub_9"}
-    if told:
-        added = {"id": "evt", "type": "customer.subscription.created",
-                 "data": {"object": {"id": "sub_9", "customer": "cus_9", "metadata": {"user_id": uid}}}}
-        assert post_event(world, monkeypatch, added, tennis).status_code == 200
-        assert post_event(world, monkeypatch, event("customer.subscription.updated", "sub_1"), pro).status_code == 200
-        assert world.row().entitlements == {"pro", "tennis"}
-    world.stripe_subs["sub_1"] = {**pro, "status": "canceled", "ended_at": T0 + 9 * DAY}
-    if told:
-        post_event(world, monkeypatch, event("customer.subscription.deleted", "sub_1"), world.stripe_subs["sub_1"])
-    else:
-        assert buy(world).status_code == 409  # no event came: checkout finds both
-    assert "on another Stripe customer" in caplog.text
+    world.stripe_subs["sub_1"] = stripe_sub()
+    world.paid.add("sub_1")
+    tennis = by_hand(world, price="price_ten_m", created=T0 + DAY)
+    pro = event("customer.subscription.updated", "sub_1")
+    assert post_event(world, monkeypatch, tennis, world.stripe_subs["sub_9"]).status_code == 200
+    assert "ALERT live subscription sub_9 is on Stripe customer cus_9" in caplog.text
+    for _ in range(renewals):
+        for e, sid in ((pro, "sub_1"), (tennis, "sub_9")):
+            assert post_event(world, monkeypatch, e, world.stripe_subs[sid]).status_code == 200
+    assert world.row().entitlements == {"pro", "tennis"} and world.row().stripe_customer_id == "cus_1"
+
+    assert post_event(world, monkeypatch, pro, ends(world, "sub_1", T0 + 9 * DAY)).status_code == 200
     got = world.client.get("/billing/entitlements").json()
     assert (got["products"], got["founder"]) == (["tennis"], True)
-    assert world.user_row().paid_subscription_ended_at is None
-    # Once that one ends as well, nothing is live anywhere and it is a lapse.
-    ended = {**tennis, "status": "canceled", "ended_at": T0 + 40 * DAY}
-    gone = {"id": "evt", "type": "customer.subscription.deleted",
-            "data": {"object": {"id": "sub_9", "customer": "cus_9"}}}
-    assert post_event(world, monkeypatch, gone, ended).status_code == 200
-    assert world.client.get("/billing/entitlements").json()["founder"] is False
+    assert buy(world).status_code == 409
+    # Once Tennis ends as well, they have stopped paying altogether.
+    assert post_event(world, monkeypatch, tennis, ends(world, "sub_9", T0 + 40 * DAY)).status_code == 200
+    got = world.client.get("/billing/entitlements").json()
+    assert (got["products"], got["founder"]) == ([], False)
+
+
+def test_nothing_final_is_written_while_one_is_live_on_another_customer(world, monkeypatch):  # noqa: F811
+    # Even with a gap between the two: a person looks at it first.
+    live_row(world, sid="sub_9", plan="tennis_monthly")
+    by_hand(world, price="price_ten_m", created=T0 + 20 * DAY)
+    world.stripe_subs["sub_1"] = stripe_sub()
+    world.paid.add("sub_1")
+    late = event("customer.subscription.deleted", "sub_1")
+    assert post_event(world, monkeypatch, late, ends(world, "sub_1", T0 + 9 * DAY)).status_code == 200
+    got = world.client.get("/billing/entitlements").json()
+    assert (got["products"], got["founder"]) == (["tennis"], True)
+
+
+def test_when_the_other_subscription_cannot_be_found_nothing_final_is_written(world, monkeypatch, caplog):  # noqa: F811
+    """The row says bundle but follows a Pro subscription, so there was a
+    second one, and Stripe does not show it on this customer."""
+    live_row(world, sid="sub_1", plan="bundle_monthly")
+    world.stripe_subs["sub_1"] = stripe_sub()
+    world.paid.add("sub_1")
+    pro = event("customer.subscription.deleted", "sub_1")
+    for _ in range(2):  # and the same when Stripe sends it again: a 200, no loop
+        assert post_event(world, monkeypatch, pro, ends(world, "sub_1", T0 + 9 * DAY)).status_code == 200
+        got = world.client.get("/billing/entitlements").json()
+        assert (got["products"], got["status"], got["founder"]) == ([], "canceled", True)
+    assert "they were paying for something else as well" in caplog.text
+    # Checkout reads the same history and does not write it off either.
+    assert buy(world).status_code == 200
+    assert checkout_params(world)["discounts"] == [{"coupon": "FOUNDER50"}]
+
+
+def test_a_followed_subscription_stripe_does_not_know_is_no_lapse_and_no_loop(world, monkeypatch, caplog):  # noqa: F811
+    live_row(world, sid="sub_9", plan="tennis_monthly")  # followed, but Stripe has no trace of it
+    world.stripe_subs["sub_1"] = stripe_sub()
+    world.paid.add("sub_1")
+    e = event("customer.subscription.deleted", "sub_1")
+    assert post_event(world, monkeypatch, e, ends(world, "sub_1", T0 + DAY)).status_code == 200
+    assert world.client.get("/billing/entitlements").json()["founder"] is True
+    assert world.row().stripe_subscription_id == "sub_9" and "ALERT Stripe has no sub_9" in caplog.text
+
+
+def test_a_real_bundle_that_ends_is_still_a_lapse(world, monkeypatch):  # noqa: F811
+    live_row(world, sid="sub_1", plan="bundle_monthly")
+    world.stripe_subs["sub_1"] = stripe_sub(price="price_bun_m")
+    world.paid.add("sub_1")
+    # Downgraded in the portal first, which is one subscription all along.
+    changed = event("customer.subscription.updated", "sub_1")
+    assert post_event(world, monkeypatch, changed, stripe_sub()).status_code == 200
+    assert world.row().plan == "pro_monthly" and world.row().entitlements == {"pro"}
+    assert post_event(world, monkeypatch, changed, ends(world, "sub_1", T0 + 9 * DAY)).status_code == 200
+    assert (world.row().plan, world.client.get("/billing/entitlements").json()["founder"]) == ("free", False)
+
+
+@pytest.mark.parametrize("how", ["renewal", "upgrade", "cancel at the end"])
+def test_what_an_ordinary_event_asks_of_stripe(world, monkeypatch, how):  # noqa: F811
+    """A new payer, a renewal and an upgrade need one read, of the
+    subscription itself. Stripe's listings may be down."""
+    asked = []
+    for target, name in ((stripe.Subscription, "retrieve"), (stripe.Subscription, "list"), (stripe.Invoice, "list")):
+        def spy(*a, _real=getattr(target, name), _name=f"{target.__name__}.{name}", **kw):
+            asked.append(_name)
+            return _real(*a, **kw)
+        monkeypatch.setattr(target, name, staticmethod(spy))
+    buy(world)
+    sid = world.stripe.pay("cs_1")
+    asked.clear()
+    done = {"id": "evt", "type": "checkout.session.completed", "data": {"object": {
+        "id": "cs_1", "mode": "subscription", "subscription": sid, "customer": "cus_1",
+        "client_reference_id": str(world.user.id)}}}
+    assert post_event(world, monkeypatch, done, world.stripe_subs[sid]).status_code == 200
+    assert world.row().entitlements == {"pro"} and asked == ["Subscription.retrieve"]
+    asked.clear()
+    e = event("customer.subscription.updated", sid)
+    if how == "cancel at the end":  # only an end looks further: is it a lapse?
+        assert post_event(world, monkeypatch, e, ends(world, sid, T0 + DAY)).status_code == 200
+        assert world.row().entitlements == frozenset()
+        assert asked == ["Subscription.retrieve", "Subscription.list", "Invoice.list"]
+        return
+    price = "price_bun_m" if how == "upgrade" else "price_pro_m"
+    now = {**world.stripe_subs[sid], "items": {"data": [{"price": {"id": price}}]}}
+    assert post_event(world, monkeypatch, e, now).status_code == 200
+    assert world.row().plan == ("bundle_monthly" if how == "upgrade" else "pro_monthly")
+    assert asked == ["Subscription.retrieve"]
+
+
+def _someone_else(world, customer):  # noqa: F811
+    async def add():
+        async with world.maker() as db:
+            other = User(cognito_id="other", email="other@example.com", role="subscriber", created_at=NOW)
+            db.add(other)
+            await db.flush()
+            db.add(Subscription(user_id=other.id, plan="free", status="active", stripe_customer_id=customer))
+            await db.commit()
+            return other.id
+    return world.run(add())
+
+
+def _rows(world):  # noqa: F811
+    async def go():
+        async with world.maker() as db:
+            return {r.user_id: r for r in (await db.execute(select(Subscription))).scalars()}
+    return world.run(go())
+
+
+def test_a_mistyped_user_id_does_not_cross_accounts(world, monkeypatch, caplog):  # noqa: F811
+    world.set_row(stripe_customer_id="cus_1")
+    other = _someone_else(world, "cus_9")
+    # Tennis for the other user, on their customer, but naming this one.
+    e = by_hand(world, price="price_ten_m")
+    assert post_event(world, monkeypatch, e, world.stripe_subs["sub_9"]).status_code == 200
+    mine, theirs = _rows(world)[world.user.id], _rows(world)[other]
+    assert mine.plan == "premium" and mine.stripe_customer_id == "cus_1" and mine.stripe_subscription_id is None
+    assert theirs.entitlements == {"tennis"}  # the customer decides, not the typed id
+
+    # Even a row that already points at it never takes over their customer.
+    async def point():
+        async with world.maker() as db:
+            rows = {r.user_id: r for r in (await db.execute(select(Subscription))).scalars()}
+            rows[other].stripe_subscription_id = None
+            rows[world.user.id].stripe_subscription_id = "sub_9"
+            rows[world.user.id].status = "expired"
+            await db.commit()
+    world.run(point())
+    assert post_event(world, monkeypatch, e, world.stripe_subs["sub_9"]).status_code == 200
+    mine = _rows(world)[world.user.id]
+    assert mine.stripe_customer_id == "cus_1" and mine.entitlements == frozenset()
+    assert "That customer is another user's: ignored." in caplog.text
+
+
+def test_someone_elses_ended_subscription_does_not_end_my_founder_pricing(world, monkeypatch):  # noqa: F811
+    world.set_row(stripe_customer_id="cus_1")
+    world.stripe_subs["sub_0"] = stripe_sub(sid="sub_0", status="canceled")  # my own, never paid
+    e = by_hand(world, price="price_ten_m")  # on a customer no row holds, naming this user by mistake
+    assert post_event(world, monkeypatch, e, ends(world, "sub_9", T0 + DAY)).status_code == 200
+    assert world.client.get("/billing/entitlements").json()["founder"] is True
 
 
 # --- Stripe has lost something, or is down ------------------------------------

@@ -213,7 +213,8 @@ def test_canceling_a_duplicate_is_not_a_lapse(world, monkeypatch, row_follows):
     assert founder(world) is True
     # When the survivor ends too, that is the lapse.
     deliver(world, monkeypatch, changed("deleted", "sub_2"),
-            stripe_sub(sid="sub_2", status="canceled", created=T0 + 60, ended_at=T0 + 200 * DAY))
+            stripe_sub(sid="sub_2", status="canceled", price="price_bun_m", created=T0 + 60,
+                       ended_at=T0 + 200 * DAY))
     assert founder(world) is False
     assert utc(world.user_row().paid_subscription_ended_at).timestamp() == T0 + 200 * DAY
 
@@ -557,7 +558,6 @@ def test_a_slow_active_event_cannot_land_after_a_canceled_one(monkeypatch, setti
         return stripe.Subscription.construct_from(stripe_sub(status=status), "k")
     monkeypatch.setattr(stripe_service, "retrieve_subscription", retrieve)
     monkeypatch.setattr(stripe_service, "customer_subscriptions", lambda cid: [])
-    monkeypatch.setattr(stripe_service, "user_subscriptions", lambda uid: [])
     monkeypatch.setattr(stripe_service, "was_paid_for", lambda sid: True)
 
     async def sync():

@@ -25,3 +25,4 @@ def stripe_is_never_reached(monkeypatch):
     def refuse(self, method, url, *args, **kwargs):
         raise AssertionError(f"a test tried to reach Stripe: {method} {url}")
     monkeypatch.setattr(type(stripe.new_default_http_client()), "request", refuse)
+    monkeypatch.setattr(stripe._http_client.HTTPXClient, "request_async", refuse)

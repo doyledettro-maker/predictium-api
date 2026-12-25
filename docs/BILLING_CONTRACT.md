@@ -128,7 +128,8 @@ This also changes the legacy `has_premium_access`. A coupon trial whose `trial_e
 - One that is live and in good standing always wins, so neither a late `deleted` for an old one nor a duplicate whose card fails can lock out someone who pays.
 - Between two good ones, the row follows the one that opens more products, whichever event came last.
 - **Pro and Tennis bought as two subscriptions open both.** The row can hold one plan, so `plan` then reads `bundle_monthly` or `bundle_annual`, and the period end is the earlier of the two. When one ends or its card fails, the other stays. Checkout never sells a second subscription, so this only happens when one is made by hand in Stripe.
-- **When you add a subscription by hand, add it to the Stripe customer already on the user's row** (`subscriptions.stripe_customer_id`), never to a new customer, and put the user id in its metadata as `user_id`. If one turns up live on another customer anyway, the API logs an `ALERT` and records no end of founder pricing until a person has sorted it out. It finds them with Stripe's search on that metadata, so one without `user_id` stays invisible.
+- **When you add a subscription by hand, add it to the Stripe customer already on the user's row** (`subscriptions.stripe_customer_id`), never to a new customer.
+- **If one turns up live on another customer anyway,** the API logs an `ALERT` and keeps the user's own customer id. On a customer that is another user's, it is ignored. The end of founder pricing is not recorded while it runs. If the row says bundle, the subscription it follows ends and the other one cannot be found, access follows what Stripe shows, nothing is recorded about founder pricing, and an `ALERT` asks a person to look.
 - One that never started (an abandoned or declined first payment) changes nothing.
 - Two or more live ones log an `ALERT`. Cancel or refund the extra by hand.
 
@@ -274,7 +275,7 @@ The Stripe account belongs to Predictium LLC (Doyle, 2026-11-13). Its live mode 
 | resource | access | for |
 |---|---|---|
 | Customers | write | create, and check whether one was deleted |
-| Subscriptions | write | read, list, search, and cancel on account deletion |
+| Subscriptions | write | read, list, and cancel on account deletion |
 | Invoices | read | whether a subscription was ever paid |
 | Checkout Sessions | write | create, read, list and **expire** |
 | Customer portal | write | open the portal |
