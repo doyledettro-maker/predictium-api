@@ -206,6 +206,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(stripe.Subscription, "modify", _modify)
     monkeypatch.setattr(stripe.Subscription, "cancel", _cancel)
     monkeypatch.setattr(stripe.Subscription, "retrieve", _retrieve)
+    monkeypatch.setattr(stripe.Subscription, "search", lambda **kw: _Page([]))  # none carry a user id here
 
     deleted_customers, unknown_customers = set(), set()  # Stripe says "deleted" / "no such customer"
 

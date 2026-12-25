@@ -557,6 +557,7 @@ def test_a_slow_active_event_cannot_land_after_a_canceled_one(monkeypatch, setti
         return stripe.Subscription.construct_from(stripe_sub(status=status), "k")
     monkeypatch.setattr(stripe_service, "retrieve_subscription", retrieve)
     monkeypatch.setattr(stripe_service, "customer_subscriptions", lambda cid: [])
+    monkeypatch.setattr(stripe_service, "user_subscriptions", lambda uid: [])
     monkeypatch.setattr(stripe_service, "was_paid_for", lambda sid: True)
 
     async def sync():

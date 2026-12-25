@@ -69,7 +69,7 @@ class DeletionStepFailed(Exception):
 
 STILL_BILLED = (
     "We couldn't confirm that your subscription will stop, so nothing was deleted. "
-    "Please try again later, or contact us and we'll do it for you."
+    "Please try again later, or contact us and we'll sort it out."
 )
 
 

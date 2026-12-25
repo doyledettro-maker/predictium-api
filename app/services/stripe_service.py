@@ -97,6 +97,11 @@ def _is_live(stripe_sub: Any) -> bool:
     return _get(stripe_sub, "status") in LIVE_STRIPE_STATUSES
 
 
+def _unseen(more: List[Any], subs: List[Any]) -> List[Any]:
+    known = {s["id"] for s in subs}
+    return [s for s in more if s["id"] not in known]
+
+
 def _ended_at(stripe_sub: Any) -> int:
     """When a canceled subscription ended (epoch seconds)."""
     return int(
@@ -202,6 +207,15 @@ class StripeService:
                 return []
             raise
 
+    def user_subscriptions(self, user_id: uuid.UUID) -> List[Any]:
+        """The user's subscriptions on ANY Stripe customer, by the user id in
+        their metadata. Checkout puts it there; one made by hand reaches a row
+        on a different customer only if it carries it too. Stripe's search can
+        be about a minute behind, so this adds to the listings, never
+        replaces them."""
+        page = stripe.Subscription.search(query=f"metadata['user_id']:'{uuid.UUID(str(user_id))}'", limit=100)
+        return list(page.auto_paging_iter())
+
     def customer_exists(self, customer_id: str) -> bool:
         """False only when Stripe says the customer was deleted."""
         try:
@@ -245,9 +259,24 @@ class StripeService:
                 return _ts(_ended_at(sub))
         return None
 
-    async def record_lapse(self, db: AsyncSession, user_id: uuid.UUID, subs: List[Any]) -> None:
+    async def record_lapse(self, db: AsyncSession, row: Subscription, subs: List[Any]) -> None:
         """Persist the end of a paid subscription on the user: once, for good.
-        The caller commits."""
+        The caller commits.
+
+        Not while they have a live subscription on another Stripe customer:
+        that is a mistake somebody made by hand, they are still paying, and
+        this cannot be undone. A person looks at it first.
+        """
+        elsewhere = [
+            s["id"] for s in subs
+            if _is_live(s) and row.stripe_customer_id and _get(s, "customer") != row.stripe_customer_id
+        ]
+        if elsewhere:
+            logger.error(
+                f"ALERT live subscription(s) {', '.join(elsewhere)} on another Stripe customer than the row's "
+                f"{row.stripe_customer_id} (user {row.user_id}). No end of founder pricing is recorded."
+            )
+            return
         if not any(_get(s, "status") == "canceled" for s in subs):
             return
         lapsed = await asyncio.to_thread(self.lapsed_at, subs)
@@ -255,12 +284,12 @@ class StripeService:
             return
         done = await db.execute(
             update(User)
-            .where(User.id == user_id, User.paid_subscription_ended_at.is_(None))
+            .where(User.id == row.user_id, User.paid_subscription_ended_at.is_(None))
             .values(paid_subscription_ended_at=lapsed)
             .execution_options(synchronize_session=False)
         )
         if done.rowcount:
-            logger.info(f"Paid subscription ended for user {user_id}: founder pricing no longer applies")
+            logger.info(f"Paid subscription ended for user {row.user_id}: founder pricing no longer applies")
 
     async def sync_customer(self, db: AsyncSession, user_id: uuid.UUID) -> CustomerState:
         """Bring the user's row in line with Stripe, whatever webhooks we got.
@@ -297,7 +326,8 @@ class StripeService:
                 if row.has_live_stripe_subscription:
                     raise StripeRecordMissing(f"subscription {followed}") from e
 
-        await self.record_lapse(db, user_id, subs)
+        subs += _unseen(await asyncio.to_thread(self.user_subscriptions, user_id), subs)
+        await self.record_lapse(db, row, subs)
         try:
             self._settle(row, subs)
         except WebhookNotApplied as e:
@@ -319,11 +349,17 @@ class StripeService:
 
     async def create_portal_session(self, customer_id: str) -> str:
         """Create a Customer Portal session returning to /billing."""
-        session = await asyncio.to_thread(
-            stripe.billing_portal.Session.create,
-            customer=customer_id,
-            return_url=f"{self.settings.frontend_url.rstrip('/')}/billing",
-        )
+        try:
+            session = await asyncio.to_thread(
+                stripe.billing_portal.Session.create,
+                customer=customer_id,
+                return_url=f"{self.settings.frontend_url.rstrip('/')}/billing",
+            )
+        except stripe.InvalidRequestError as e:
+            if is_missing(e):
+                # Raises StripeRecordMissing unless Stripe says it was deleted.
+                await asyncio.to_thread(self.customer_exists, customer_id)
+            raise
         logger.info(f"Created portal session for customer: {customer_id}")
         return session.url
 
@@ -421,8 +457,9 @@ class StripeService:
             # may have another subscription that is fine. Look at all of them.
             for cid in {c for c in (customer_id, row.stripe_customer_id) if c}:
                 listed = await asyncio.to_thread(self.customer_subscriptions, cid)
-                subs += [s for s in listed if s["id"] not in [known["id"] for known in subs]]
-            await self.record_lapse(db, row.user_id, subs)
+                subs += _unseen(listed, subs)
+            subs += _unseen(await asyncio.to_thread(self.user_subscriptions, row.user_id), subs)
+            await self.record_lapse(db, row, subs)
         self._settle(row, subs)
         await db.commit()
         logger.info(

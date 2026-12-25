@@ -215,7 +215,7 @@ class FakeStripe:
         self.deleted = set()  # customers that read back as deleted
         self.unknown = set()  # ids this key has never heard of: wrong mode or account
         for target, name in (
-            (stripe.Subscription, "list"), (stripe.Subscription, "retrieve"), (stripe.Invoice, "list"),
+            (stripe.Subscription, "list"), (stripe.Subscription, "retrieve"), (stripe.Subscription, "search"), (stripe.Invoice, "list"),
             (stripe.Customer, "create"), (stripe.Customer, "retrieve"),
             (stripe.checkout.Session, "create"), (stripe.checkout.Session, "list"),
             (stripe.checkout.Session, "expire"), (stripe.checkout.Session, "retrieve"),
@@ -259,6 +259,11 @@ class FakeStripe:
             raise missing("subscription")
         return _obj(self.subs[sid])
 
+    def subscription_search(self, query, limit):
+        wanted = query.removeprefix("metadata['user_id']:'").removesuffix("'")
+        return self._page([_obj(d) for d in self.subs.values()
+                           if d["customer"] not in self.unknown and d["metadata"].get("user_id") == wanted])
+
     def invoice_list(self, subscription, status, limit):
         assert status == "paid"
         data = [{"id": "in_1", "total": 749}] if subscription in self.paid else []
@@ -300,7 +305,7 @@ class FakeStripe:
         return stripe.checkout.Session.construct_from(dict(self.sessions[sid]), "sk_test_dummy")
 
     def portal_create(self, **params):
-        if params["customer"] in self.deleted:
+        if params["customer"] in self.deleted | self.unknown:
             raise missing("customer")
         self.calls.append(("portal", params))
         return SimpleNamespace(url="https://billing.stripe.com/p/session/1")

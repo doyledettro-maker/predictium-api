@@ -456,6 +456,39 @@ def test_pro_and_tennis_bought_separately_open_both(world, monkeypatch, caplog):
     assert world.client.get("/billing/entitlements").json()["founder"] is True
 
 
+@pytest.mark.parametrize("told", [True, False])
+def test_a_paid_subscription_on_another_customer_is_never_a_lapse(world, monkeypatch, caplog, told):  # noqa: F811
+    """Someone added Tennis by hand on a second Stripe customer. When Pro on
+    the first one ends, they are still paying: no lapse, and Tennis stays."""
+    uid = str(world.user.id)
+    live_row(world, sid="sub_1", plan="pro_monthly")
+    pro = stripe_sub(user_id=uid)
+    tennis = stripe_sub(sid="sub_9", price="price_ten_m", customer="cus_9", user_id=uid, created=T0 + DAY)
+    world.stripe_subs.update(sub_1=pro, sub_9=tennis)
+    world.paid |= {"sub_1", "sub_9"}
+    if told:
+        added = {"id": "evt", "type": "customer.subscription.created",
+                 "data": {"object": {"id": "sub_9", "customer": "cus_9", "metadata": {"user_id": uid}}}}
+        assert post_event(world, monkeypatch, added, tennis).status_code == 200
+        assert post_event(world, monkeypatch, event("customer.subscription.updated", "sub_1"), pro).status_code == 200
+        assert world.row().entitlements == {"pro", "tennis"}
+    world.stripe_subs["sub_1"] = {**pro, "status": "canceled", "ended_at": T0 + 9 * DAY}
+    if told:
+        post_event(world, monkeypatch, event("customer.subscription.deleted", "sub_1"), world.stripe_subs["sub_1"])
+    else:
+        assert buy(world).status_code == 409  # no event came: checkout finds both
+    assert "on another Stripe customer" in caplog.text
+    got = world.client.get("/billing/entitlements").json()
+    assert (got["products"], got["founder"]) == (["tennis"], True)
+    assert world.user_row().paid_subscription_ended_at is None
+    # Once that one ends as well, nothing is live anywhere and it is a lapse.
+    ended = {**tennis, "status": "canceled", "ended_at": T0 + 40 * DAY}
+    gone = {"id": "evt", "type": "customer.subscription.deleted",
+            "data": {"object": {"id": "sub_9", "customer": "cus_9"}}}
+    assert post_event(world, monkeypatch, gone, ended).status_code == 200
+    assert world.client.get("/billing/entitlements").json()["founder"] is False
+
+
 # --- Stripe has lost something, or is down ------------------------------------
 
 
@@ -577,6 +610,14 @@ def test_portal_for_a_deleted_customer_is_a_400(world):  # noqa: F811
     world.stripe.deleted.add("cus_1")
     r = world.client.post("/billing/create-portal-session")
     assert r.status_code == 400 and "subscribe first" in r.json()["detail"]
+
+
+def test_portal_for_a_customer_stripe_does_not_know_is_a_503(world, caplog):  # noqa: F811
+    world.set_row(stripe_customer_id="cus_1")
+    world.stripe.unknown.add("cus_1")
+    r = world.client.post("/billing/create-portal-session")
+    assert r.status_code == 503 and "couldn't open your billing page" in r.json()["detail"]
+    assert "ALERT Stripe has no customer cus_1" in caplog.text
 
 
 @pytest.mark.parametrize("error", [

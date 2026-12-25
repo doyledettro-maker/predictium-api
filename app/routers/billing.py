@@ -486,6 +486,11 @@ async def create_portal_session(
     try:
         async with stripe_slot():
             url = await stripe_service.create_portal_session(customer_id=subscription.stripe_customer_id)
+    except StripeRecordMissing as e:
+        logger.error(
+            f"ALERT Stripe has no {e}, which we hold for user {subscription.user_id}. Is this the right key and mode?"
+        )
+        raise _try_again(PORTAL_FAILED)
     except (stripe.StripeError, BillingBusy) as e:
         if isinstance(e, stripe.StripeError) and is_missing(e):
             # Deleted in Stripe. Their next checkout makes a new customer.

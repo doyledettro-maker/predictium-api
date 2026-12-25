@@ -70,7 +70,7 @@ All of these require the Cognito bearer token.
 - **`POST /billing/create-portal-session`**
   - **Request:** no body; any body is ignored. It returns to `{FRONTEND_URL}/billing`.
   - **Response:** `{ url, portal_url }`.
-  - **Refusals:** 400 when the user has no Stripe customer (never subscribed, or deleted in Stripe). 503 with a sentence when Stripe is not answering.
+  - **Refusals:** 400 when the user has no Stripe customer (never subscribed, or deleted in Stripe). 503 with a sentence when Stripe is not answering or does not know the customer we hold.
 - **`GET /billing/subscription`** returns:
   ```json
   {
@@ -128,6 +128,7 @@ This also changes the legacy `has_premium_access`. A coupon trial whose `trial_e
 - One that is live and in good standing always wins, so neither a late `deleted` for an old one nor a duplicate whose card fails can lock out someone who pays.
 - Between two good ones, the row follows the one that opens more products, whichever event came last.
 - **Pro and Tennis bought as two subscriptions open both.** The row can hold one plan, so `plan` then reads `bundle_monthly` or `bundle_annual`, and the period end is the earlier of the two. When one ends or its card fails, the other stays. Checkout never sells a second subscription, so this only happens when one is made by hand in Stripe.
+- **When you add a subscription by hand, add it to the Stripe customer already on the user's row** (`subscriptions.stripe_customer_id`), never to a new customer, and put the user id in its metadata as `user_id`. If one turns up live on another customer anyway, the API logs an `ALERT` and records no end of founder pricing until a person has sorted it out. It finds them with Stripe's search on that metadata, so one without `user_id` stays invisible.
 - One that never started (an abandoned or declined first payment) changes nothing.
 - Two or more live ones log an `ALERT`. Cancel or refund the extra by hand.
 
@@ -141,6 +142,17 @@ This also changes the legacy `has_premium_access`. A coupon trial whose `trial_e
 - **Stripe does not know the customer** (or the subscription our row follows), and our row shows one that may still bill (active, trialing, past_due, or a paid plan still in its period): 503 with a sentence, an `ALERT`, and nothing is deleted. Otherwise a wrong key could remove the account and leave the subscription charging.
 - **Stripe does not know them and our row shows nothing live:** the deletion goes ahead with an `ALERT`, so nobody is trapped.
 - **Stripe shows the customer as deleted:** the deletion goes ahead.
+
+**Finishing a refused deletion (support).** Watch the logs for `ALERT account deletion refused`. It names our user id and the Stripe id that was not found. The person was told nothing was deleted and to contact us.
+1. Check the API's Stripe key: right account, right mode? If not, fix the key and ask them to delete again. Stop here.
+2. If the key is right, search the Stripe Dashboard for the person by email and by our user id. Cancel anything that can still bill them.
+3. Only when nothing can bill them, clear the row so the deletion can run:
+   ```sql
+   UPDATE subscriptions SET plan = 'free', status = 'canceled', current_period_end = NULL,
+          stripe_customer_id = NULL, stripe_subscription_id = NULL
+   WHERE user_id = '<user id from the ALERT>';
+   ```
+4. Ask them to delete the account again. It needs their own sign-in, so we cannot press it for them.
 
 **A deleted account** that starts billing again, for example a checkout finished after the deletion, is canceled in Stripe at once. If Stripe will not cancel it, the route answers 503 and Stripe sends the event again.
 
@@ -257,6 +269,21 @@ The Stripe account belongs to Predictium LLC (Doyle, 2026-11-13). Its live mode 
 - `FRONTEND_URL`;
 - `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET`, in the same mode as the prices.
 
+**The Stripe key** must be a normal secret key (`sk_`) or a restricted key (`rk_`) of the Predictium account. Not an organization key (`sk_org_`): those need an extra header naming the account, which the API does not send. A restricted key needs:
+
+| resource | access | for |
+|---|---|---|
+| Customers | write | create, and check whether one was deleted |
+| Subscriptions | write | read, list, search, and cancel on account deletion |
+| Invoices | read | whether a subscription was ever paid |
+| Checkout Sessions | write | create, read, list and **expire** |
+| Customer portal | write | open the portal |
+| Prices, Coupons, Promotion Codes | read | `app.launch_check` |
+
+Without one of these, checkout or account deletion answers 503. Try the key in TEST mode with exactly these permissions first.
+
+**One deployment serves one webhook endpoint.** There is one `STRIPE_WEBHOOK_SECRET`, so events from a second endpoint, or from the other mode, fail the signature check with a 400. TEST and live each need their own deployment.
+
 **Test and live data must not mix.** A TEST subscription that ends would mark that user as lapsed for good, and TEST customer ids do not work in live mode. Run the TEST-mode end-to-end check against a non-production database.
 
 **Database: run migration 012 BEFORE MERGING.** Merging to `main` builds and pushes the `:latest` image, so there may be no gap between merging and deploying. `database/migrations/012_paid_plans_and_founder_facts.sql`:
@@ -281,6 +308,7 @@ Both should be 0 in production if the TEST run used its own database. If not, st
 2. Run 012 on production and check it with the queries at the end of the file.
 3. Merge. The image builds and is pushed as `:latest`.
 4. Deploy, then try sign-in, `/billing/subscription` and `/billing/entitlements`.
+5. Also try `DELETE /me` on a throwaway account made for this, because this build changes that path even while nothing is on sale. Expect a 202, the account gone, and the same token refused with a 401 afterwards.
 
 **Rolling back:** redeploy the previous image. **Leave 012 in place and do not run 011:** the old build works with 012, and 011 would refuse the new plan names. **Once billing is live, fix forward instead.** The previous build cannot open a checkout, answers 200 to webhooks it failed to apply (so Stripe never sends them again), and reads an unknown price as `free`, which would lock out people who pay.
 

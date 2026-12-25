@@ -13,3 +13,15 @@ for key, value in {
     "STRIPE_WEBHOOK_SECRET": "whsec_dummy",
 }.items():
     os.environ.setdefault(key, value)
+
+import pytest  # noqa: E402  (after the settings above, which the app reads on import)
+
+
+@pytest.fixture(autouse=True)
+def stripe_is_never_reached(monkeypatch):
+    """A Stripe call a test forgot to fake fails here instead of going out."""
+    import stripe
+
+    def refuse(self, method, url, *args, **kwargs):
+        raise AssertionError(f"a test tried to reach Stripe: {method} {url}")
+    monkeypatch.setattr(type(stripe.new_default_http_client()), "request", refuse)
