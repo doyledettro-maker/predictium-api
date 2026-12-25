@@ -54,6 +54,12 @@ def checks():
             and field(recurring, "interval") == PLANS[plan].interval
             and field(recurring, "interval_count", 1) == 1
         )
+        # Tax goes on top of the price (Doyle, 2026-12-25). Nothing collects
+        # it until Managed Payments is on; from then it must be said so.
+        behavior = field(price, "tax_behavior")
+        yield behavior == "exclusive" or not s.stripe_managed_payments, (
+            f"{plan}: tax_behavior={behavior} (want exclusive; required once STRIPE_MANAGED_PAYMENTS is on)"
+        )
         yield ok, f"{plan}: {pid} active={field(price, 'active')} livemode={field(price, 'livemode')} " \
                   f"amount={field(price, 'unit_amount')} (want {PLANS[plan].amount_cents}) " \
                   f"interval={field(recurring, 'interval')} (want {PLANS[plan].interval})"

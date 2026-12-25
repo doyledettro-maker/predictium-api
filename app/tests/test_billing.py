@@ -214,10 +214,12 @@ class FakeStripe:
         self.calls, self.slow, self.lock = calls, 0.0, threading.Lock()
         self.subs, self.paid = {}, set()  # subscriptions by id; ids with a paid invoice
         self.sessions, self.keys, self.customers = {}, {}, 0
+        self.invoices, self.refunds, self.canceled = {}, [], []
         self.deleted = set()  # customers that read back as deleted
         self.unknown = set()  # ids this key has never heard of: wrong mode or account
         for target, name in (
             (stripe.Subscription, "list"), (stripe.Subscription, "retrieve"), (stripe.Invoice, "list"),
+            (stripe.Subscription, "cancel"), (stripe.InvoicePayment, "list"), (stripe.Refund, "list"),
             (stripe.Customer, "create"), (stripe.Customer, "retrieve"),
             (stripe.checkout.Session, "create"), (stripe.checkout.Session, "list"),
             (stripe.checkout.Session, "expire"), (stripe.checkout.Session, "retrieve"),
@@ -250,30 +252,64 @@ class FakeStripe:
         self.paid.add(sid)
         return sid
 
-    @staticmethod
-    def _shown(d, expanded):
-        """Stripe answers a bare invoice id unless asked to expand it."""
-        invoice = d.get("latest_invoice")
-        if not expanded and isinstance(invoice, dict):
-            return _obj({**d, "latest_invoice": invoice["id"]})
-        return _obj(d)
-
-    def subscription_list(self, customer, status, limit, expand=()):
+    def subscription_list(self, customer, status, limit):
         assert status == "all"
         if customer in self.deleted | self.unknown:
             raise missing("customer")
-        return self._page([self._shown(d, "data.latest_invoice" in expand)
+        return self._page([_obj(d)
                            for d in self.subs.values() if d["customer"] == customer])
 
-    def subscription_retrieve(self, sid, expand=()):
+    def subscription_retrieve(self, sid):
         if sid not in self.subs or self.subs[sid]["customer"] in self.unknown:
             raise missing("subscription")
-        return self._shown(self.subs[sid], "latest_invoice" in expand)
+        return _obj(self.subs[sid])
 
-    def invoice_list(self, subscription, status, limit):
-        assert status == "paid"
-        data = [{"id": "in_1", "total": 749}] if subscription in self.paid else []
+    @staticmethod
+    def _list(data):
         return stripe.ListObject.construct_from({"object": "list", "data": data}, "sk_test_dummy")
+
+    def bill(self, sid, created, amount=1499, status="paid", total=None):
+        """An invoice of this subscription, and its payment when paid."""
+        n = len(self.invoices) + 1
+        sub = self.subs.get(sid, {})
+        self.invoices[f"in_{n}"] = {
+            "id": f"in_{n}", "customer": sub.get("customer", "cus_1"), "status": status, "created": created,
+            "total": amount if total is None else total, "paid_with": f"pi_{n}" if status == "paid" else None,
+            "parent": {"subscription_details": {"subscription": sid, "metadata": sub.get("metadata", {})}}}
+        return f"pi_{n}"
+
+    def refund(self, intent, amount=None, status="succeeded"):
+        [invoice] = [i for i in self.invoices.values() if i["paid_with"] == intent]
+        r = {"id": f"re_{len(self.refunds) + 1}", "object": "refund", "payment_intent": intent, "currency": "usd",
+             "amount": invoice["total"] if amount is None else amount, "status": status}
+        self.refunds.append(r)
+        return r
+
+    def invoice_list(self, subscription, limit, status=None, created=None):
+        data = [i for i in self.invoices.values()
+                if i["parent"]["subscription_details"]["subscription"] == subscription]
+        if subscription in self.paid and not any(i["status"] == "paid" for i in data):
+            data.append({"id": "in_0", "total": 749, "status": "paid", "created": 1})  # paid once, long ago
+        return self._list([i for i in data if (status is None or i["status"] == status)
+                           and (created is None or i["created"] >= created["gte"])])
+
+    def invoicepayment_list(self, limit, invoice=None, payment=None, status=None, expand=()):
+        found = [i for i in self.invoices.values() if i["paid_with"]
+                 and (i["id"] == invoice if invoice else i["paid_with"] == payment["payment_intent"])]
+        return self._list([{"id": "inpay", "status": "paid", "amount_paid": i["total"], "currency": "usd",
+                            "payment": {"type": "payment_intent", "payment_intent": i["paid_with"]},
+                            "invoice": i if "data.invoice" in expand else i["id"]} for i in found])
+
+    def refund_list(self, payment_intent, limit):
+        return self._list([r for r in self.refunds if r["payment_intent"] == payment_intent])
+
+    def subscription_cancel(self, sid, prorate, invoice_now):
+        assert (prorate, invoice_now) == (False, False)
+        if self.subs[sid]["status"] == "canceled":
+            raise missing("subscription")
+        self.canceled.append(sid)
+        self.subs[sid] = {**self.subs[sid], "status": "canceled", "ended_at": int(time.time())}
+        return _obj(self.subs[sid])
 
     def customer_create(self, email, metadata, idempotency_key):
         if idempotency_key not in self.keys:
@@ -490,13 +526,45 @@ def test_buying_tennis_does_not_take_the_beta_away(world, settings, monkeypatch)
     # has_premium_access opens the NBA game detail, free for all in the beta.
     def premium():
         return world.client.get("/billing/subscription").json()["has_premium_access"]
+    for plan in PRO_PLANS:
+        monkeypatch.setattr(settings, catalog.PLANS[plan].price_setting, "")
     assert premium() is True
     live_row(world, sid="sub_1", plan="tennis_monthly")
     assert premium() is True
     world.set_row(plan="free", status="canceled")
     assert premium() is True
-    monkeypatch.setattr(settings, "beta_auto_premium", False)  # Pro is on sale
+    monkeypatch.setattr(settings, "stripe_pro_monthly_price_id", "price_pro_m")  # Pro goes on sale
     assert premium() is False
+
+
+@pytest.mark.parametrize("on_sale", PRO_PLANS)
+def test_nba_detail_needs_the_pro_product_once_pro_is_on_sale(world, settings, monkeypatch, on_sale):
+    """Everyone who signed up in the beta holds "premium". It must not open
+    what others pay for, however and whenever they got it."""
+    from app.routers import predictions as predictions_router
+
+    async def detail(game_id):
+        return {"game_id": game_id, "model_version": "v2"}  # model_version is premium only
+    monkeypatch.setattr(predictions_router.prediction_service, "get_game_detail", detail)
+    world.app.include_router(predictions_router.router)
+
+    def opens(**row):
+        live_row(world, sid="sub_1")
+        world.set_row(trial_ends_at=None, **row)
+        r = world.client.get("/predictions/games/BOS@CLE_2027-01-08")
+        assert r.status_code == 200
+        return "model_version" in r.json()
+    beta = dict(plan="premium", status="active", stripe_subscription_id=None, current_period_end=None)
+    for plan in PRO_PLANS:
+        monkeypatch.setattr(settings, catalog.PLANS[plan].price_setting, "")
+    assert opens(**beta) is True and opens(plan="tennis_monthly") is True  # Tennis alone on sale: still free
+    monkeypatch.setattr(settings, catalog.PLANS[on_sale].price_setting, "price_now")
+    assert opens(**beta) is False
+    assert opens(**{**beta, "status": "trialing"}) is False  # a "premium" coupon
+    assert opens(plan="tennis_monthly") is False
+    for plan in PRO_PLANS:
+        assert opens(plan=plan) is True
+    assert opens(plan="pro_monthly", status="canceled") is False
 
 
 def test_portal_needs_no_body_and_returns_to_billing(world):
@@ -599,14 +667,12 @@ def test_cancellation_returns_the_user_to_free(world, monkeypatch):
     assert (row.plan, row.status) == ("free", "canceled") and row.entitlements == frozenset()
 
 
-def failed_renewal(interval_days=30, days_ago=0, paid_before=True, sid="sub_1", price="price_pro_m"):
+def failed_renewal(interval_days=30, days_ago=0, sid="sub_1", price="price_pro_m"):
     """What Stripe shows once a renewal has failed: past_due, and the period
     has ALREADY moved to the new one that nobody paid for."""
     renewed = int(datetime.now(timezone.utc).timestamp()) - days_ago * DAY
     s = stripe_sub(status="past_due", sid=sid, price=price, end=renewed + interval_days * DAY, end_on_item=True)
     s["items"]["data"][0]["current_period_start"] = renewed
-    # A little after the renewal, so a test can tell the two apart.
-    s["latest_invoice"] = {"id": "in_new", "created": renewed + 7200, "status": "open"}
     return s
 
 
@@ -623,11 +689,15 @@ def test_access_lasts_while_stripe_retries_a_failed_renewal_and_is_capped(
 
     def products(days_ago):
         s = failed_renewal(interval, days_ago, price=price)
+        # A little after the renewal, so the two can be told apart.
+        due = s["items"]["data"][0]["current_period_start"] + 7200
+        world.stripe.invoices.clear()
+        world.stripe.bill("sub_1", due, status="open")
         assert post_event(world, monkeypatch, PAYMENT_FAILED, s).status_code == 200
         got = world.client.get("/billing/entitlements").json()
         assert got["status"] == "past_due" and got["plan"] == plan
-        due = world.row().current_period_end.replace(tzinfo=timezone.utc)
-        assert due.timestamp() == s["latest_invoice"]["created"]  # the unpaid invoice, not the new period
+        until = world.row().current_period_end.replace(tzinfo=timezone.utc)
+        assert until.timestamp() == due  # the unpaid invoice, not the new period
         return got["products"]
     assert products(0) == products(14) == products(20) == ["tennis"]
     # The last event never came. A new period of a month, or a YEAR, was never
@@ -671,10 +741,30 @@ def test_a_first_payment_that_never_succeeds_opens_nothing(world, monkeypatch):
         assert got["status"] != "past_due"
 
 
+def test_the_cap_counts_from_the_first_unpaid_invoice_not_the_latest(world, monkeypatch):
+    # Stripe left it past due and made a second monthly invoice. The three
+    # weeks must not start again with it.
+    live_row(world, sid="sub_1", plan="pro_monthly")
+    now = int(datetime.now(timezone.utc).timestamp())
+    world.stripe.bill("sub_1", now - 62 * DAY)
+    world.stripe.bill("sub_1", now - 31 * DAY, status="open")
+    world.stripe.bill("sub_1", now - DAY, status="open")
+    post_event(world, monkeypatch, PAYMENT_FAILED, failed_renewal(days_ago=1))
+    assert world.row().status == "past_due" and world.row().entitlements == frozenset()
+    # An old one left open does not count against someone who has paid since.
+    world.stripe.bill("sub_1", now - 5 * DAY)
+    post_event(world, monkeypatch, PAYMENT_FAILED, failed_renewal(days_ago=1))
+    assert world.row().entitlements == {"pro"}
+    # One Stripe has given up on is still an unpaid one.
+    world.stripe.bill("sub_1", now - 4 * DAY, status="uncollectible")
+    post_event(world, monkeypatch, PAYMENT_FAILED, failed_renewal(days_ago=1))
+    until = world.row().current_period_end.replace(tzinfo=timezone.utc)
+    assert until.timestamp() == now - 4 * DAY
+
+
 def test_without_an_invoice_to_read_the_new_period_start_is_used(world, monkeypatch):
     live_row(world, sid="sub_1", plan="pro_annual")
-    s = {**failed_renewal(365, days_ago=22), "latest_invoice": "in_new"}  # not expanded
-    post_event(world, monkeypatch, PAYMENT_FAILED, s)
+    post_event(world, monkeypatch, PAYMENT_FAILED, failed_renewal(365, days_ago=22))
     assert world.row().status == "past_due" and world.row().entitlements == frozenset()
 
 

@@ -808,7 +808,7 @@ def test_subscription_updated_on_current_stripe_objects(env, monkeypatch):
             stripe_subscription_id="sub_w"))
         await db.commit()
     env.run(link)
-    paid = stripe.ListObject.construct_from({"object": "list", "data": [{"id": "in_0", "total": 1499}]}, "k")
+    paid = stripe.ListObject.construct_from({"object": "list", "data": [{"id": "in_0", "total": 1499, "status": "paid"}]}, "k")
     monkeypatch.setattr(stripe.Invoice, "list", lambda **kw: paid)
     env.stripe_subs["sub_w"] = {  # the handler re-reads it from Stripe
         "id": "sub_w", "customer": "cus_w", "status": "past_due", "trial_end": 1790000000,

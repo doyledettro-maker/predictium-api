@@ -528,6 +528,19 @@ def test_launch_check_reads_real_stripe_objects(settings, monkeypatch):  # noqa:
     monkeypatch.setattr(settings, "beta_auto_premium", False)
     monkeypatch.setattr(settings, "paid_launch", True)
     assert [line for ok, line in launch_check.checks() if not ok] == []
+    # Tax goes on top, and once something collects it every price must say so.
+    said = {}
+    real_price = stripe.Price.retrieve
+    monkeypatch.setattr(stripe.Price, "retrieve", staticmethod(
+        lambda pid: stripe.Price.construct_from({**real_price(pid).to_dict(), "tax_behavior": said.get(pid, "exclusive")}, "k")))
+    with monkeypatch.context() as m:
+        m.setattr(settings, "stripe_managed_payments", True)
+        assert [line for ok, line in launch_check.checks() if not ok] == []
+        said.update(price_ten_m="unspecified", price_ten_y="inclusive")
+        assert [line.split(" (")[0] for ok, line in launch_check.checks() if not ok] == [
+            "tennis_monthly: tax_behavior=unspecified", "tennis_annual: tax_behavior=inclusive"]
+        m.setattr(settings, "stripe_managed_payments", False)
+        assert [line for ok, line in launch_check.checks() if not ok] == []
     # Tennis alone is a valid launch, with the beta grant still on.
     pro = ("stripe_pro_monthly_price_id", "stripe_pro_annual_price_id",
            "stripe_bundle_monthly_price_id", "stripe_bundle_annual_price_id")

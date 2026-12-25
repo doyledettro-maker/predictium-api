@@ -154,7 +154,14 @@ class Subscription(Base):
 
     @property
     def has_premium_access(self) -> bool:
-        """Check if user has Premium access (any pro plan or legacy premium)."""
+        """Whether the NBA game detail opens.
+
+        Until Pro is on sale it is part of the beta. From the moment any Pro
+        or bundle plan has a price it is paid for: only the `pro` product
+        opens it, and an old `premium` row, granted at sign-up, does not.
+        """
+        if get_settings().pro_on_sale:
+            return PRODUCT_PRO in self.entitlements
         if self.stripe_subscription_id and get_settings().beta_auto_premium:
             # Every new user still gets this for free, so somebody who bought
             # Tennis (or stopped) must not end up with less than they had.

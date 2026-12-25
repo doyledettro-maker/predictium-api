@@ -93,6 +93,18 @@ def subscription_price_id(stripe_sub: Any) -> Optional[str]:
     return _get(_get(items[0], "price", {}), "id")
 
 
+def _period_start(stripe_sub: Any) -> Optional[int]:
+    items = _get(_get(stripe_sub, "items", {}), "data", []) or [{}]
+    return _get(items[0], "current_period_start") or _get(stripe_sub, "current_period_start")
+
+
+def _invoice_subscription(invoice: Any) -> Optional[str]:
+    """The subscription an invoice is for, in the current API's place for it
+    or the one before 2025-03-31."""
+    details = _get(_get(invoice, "parent", {}), "subscription_details", {})
+    return _get(invoice, "subscription") or _get(details, "subscription")
+
+
 def _is_live(stripe_sub: Any) -> bool:
     return _get(stripe_sub, "status") in LIVE_STRIPE_STATUSES
 
@@ -199,9 +211,7 @@ class StripeService:
     def customer_subscriptions(self, customer_id: str) -> List[Any]:
         """Every subscription the customer has had, from Stripe itself."""
         try:
-            page = stripe.Subscription.list(
-                customer=customer_id, status="all", limit=100, expand=["data.latest_invoice"]
-            )
+            page = stripe.Subscription.list(customer=customer_id, status="all", limit=100)
             return list(page.auto_paging_iter())
         except stripe.InvalidRequestError as e:
             # A customer deleted in Stripe: their subscriptions ended with it.
@@ -227,7 +237,8 @@ class StripeService:
 
     def retrying_since(self, subs: List[Any]) -> Dict[str, datetime]:
         """For each subscription whose renewal Stripe is retrying, when the
-        unpaid invoice was made.
+        first invoice still unpaid was made. The first, because Stripe makes a
+        new one each period, and the cap must not start again with each.
 
         By then Stripe has already moved the period to the new one, so the
         period end says nothing about what was paid. One that was never paid
@@ -236,16 +247,102 @@ class StripeService:
         """
         since = {}
         for sub in subs:
-            if _get(sub, "status") != "past_due" or not self.was_paid_for(sub["id"]):
+            if _get(sub, "status") != "past_due":
                 continue
-            item = (_get(_get(sub, "items", {}), "data", []) or [{}])[0]
-            when = (
-                _get(_get(sub, "latest_invoice"), "created")
-                or _get(item, "current_period_start")
-                or _get(sub, "current_period_start")
-            )
+            invoices = _get(stripe.Invoice.list(subscription=sub["id"], limit=100), "data", [])
+            paid = [_get(i, "created", 0) for i in invoices if _get(i, "status") == "paid" and _get(i, "total", 0) > 0]
+            if not paid:
+                continue
+            # Only since the last one paid: an old invoice left open does not
+            # count against somebody who has paid since.
+            unpaid = [
+                _get(i, "created", 0) for i in invoices
+                if _get(i, "status") in ("open", "uncollectible") and _get(i, "created", 0) > max(paid)
+            ]
+            when = min(unpaid) if unpaid else _period_start(sub)
             since[sub["id"]] = _ts(when) or datetime.now(timezone.utc)
         return since
+
+    def period_refunded(self, sub: Any) -> bool:
+        """Whether everything paid for the current period has been given back.
+
+        Several partial refunds count once they add up to all of it. A refund
+        for an earlier period does not, and one that is pending, failed or
+        canceled is not money given back.
+        """
+        start = _period_start(sub)
+        if not start:
+            return False
+        paid = refunded = 0
+        # The renewal's invoice and any for a plan switch since. An hour of
+        # slack: the first is made at the very second the period starts.
+        for invoice in _get(
+            stripe.Invoice.list(subscription=sub["id"], status="paid", created={"gte": start - 3600}, limit=100),
+            "data", [],
+        ):
+            for part in _get(stripe.InvoicePayment.list(invoice=invoice["id"], status="paid", limit=100), "data", []):
+                paid += _get(part, "amount_paid", 0)
+                intent = _get(_get(part, "payment", {}), "payment_intent")
+                if not intent:
+                    continue
+                for refund in _get(stripe.Refund.list(payment_intent=intent, limit=100), "data", []):
+                    if _get(refund, "currency") != _get(part, "currency"):
+                        logger.error(f"ALERT refund {refund['id']} is in another currency than its payment; not counted")
+                    elif _get(refund, "status") == "succeeded":
+                        refunded += _get(refund, "amount", 0)
+        return paid > 0 and refunded >= paid
+
+    async def _end_if_refunded(self, sub: Any) -> Any:
+        """Cancel a live subscription whose current period was fully refunded
+        (Doyle, 2026-12-25: a full refund ends access), so nobody is billed
+        again without having access. Returns it as it now stands."""
+        if not _is_live(sub) or not await asyncio.to_thread(self.period_refunded, sub):
+            return sub
+        sid = sub["id"]
+        try:
+            ended = await asyncio.to_thread(stripe.Subscription.cancel, sid, prorate=False, invoice_now=False)
+        except stripe.InvalidRequestError:
+            # Someone else canceled it in between, or a lost reply to our own.
+            ended = await asyncio.to_thread(self.retrieve_subscription, sid)
+            if _is_live(ended):
+                raise
+        logger.info(f"Canceled {sid}: its current period was fully refunded")
+        return ended
+
+    def subscriptions_paid_by(self, payment_intent: str) -> List[Any]:
+        """The invoices one payment went to, that belong to a subscription."""
+        parts = stripe.InvoicePayment.list(
+            payment={"type": "payment_intent", "payment_intent": payment_intent}, expand=["data.invoice"], limit=100
+        )
+        invoices = [_get(part, "invoice", {}) for part in _get(parts, "data", [])]
+        return [i for i in invoices if _invoice_subscription(i)]
+
+    async def _handle_refund(self, db: AsyncSession, obj: Any) -> None:
+        """A refund, ours or one Stripe issued, in whatever state it is now.
+        What counts is what Stripe shows, not which event this was."""
+        intent = _get(obj, "payment_intent")
+        if not intent:
+            return
+        undone = _get(obj, "object") == "refund" and _get(obj, "status") in ("failed", "canceled")
+        for invoice in await asyncio.to_thread(self.subscriptions_paid_by, intent):
+            subscription_id = _invoice_subscription(invoice)
+            details = _get(_get(invoice, "parent", {}), "subscription_details", {})
+            try:
+                row = await self.sync_subscription(
+                    db, subscription_id,
+                    customer_id=_get(invoice, "customer"),
+                    user_id=_get(_get(details, "metadata", {}), "user_id"),
+                    refund=True,
+                )
+            except WebhookUnmatched:
+                logger.info(f"Refund for {subscription_id}, which is not one of our users' subscriptions")
+                continue
+            if undone:
+                logger.error(
+                    f"ALERT refund {_get(obj, 'id')} did not reach user {row.user_id} (status {_get(obj, 'status')}, "
+                    f"subscription {subscription_id}). If it had already ended their access, they now have neither "
+                    "the money nor the access. Put it right by hand."
+                )
 
     def lapsed_at(self, subs: List[Any], theirs: Set[str]) -> Optional[datetime]:
         """When one of the user's own paid subscriptions (`theirs`) first ended
@@ -375,6 +472,8 @@ class StripeService:
                 if row.has_live_stripe_subscription:
                     raise StripeRecordMissing(f"subscription {followed}") from e
 
+        # A full refund we never heard about ends here instead.
+        subs = [await self._end_if_refunded(s) for s in subs]
         await self.record_lapse(db, row, subs)
         try:
             self._settle(row, subs, await asyncio.to_thread(self.retrying_since, subs))
@@ -426,7 +525,7 @@ class StripeService:
     def retrieve_subscription(self, subscription_id: str) -> Any:
         """Read the subscription's current state from Stripe (the source of
         truth; isolated so tests can stub it)."""
-        return stripe.Subscription.retrieve(subscription_id, expand=["latest_invoice"])
+        return stripe.Subscription.retrieve(subscription_id)
 
     async def _locked_row(self, db: AsyncSession, column: Any, value: Any) -> Optional[Subscription]:
         # stripe_customer_id is not unique in the schema; never raise on a
@@ -478,8 +577,10 @@ class StripeService:
         *,
         customer_id: Optional[str] = None,
         user_id: Optional[str] = None,
+        refund: bool = False,
     ) -> Subscription:
-        """Write a Stripe subscription's current state onto the user's row."""
+        """Write a Stripe subscription's current state onto the user's row.
+        With `refund`, first end it if its current period was fully refunded."""
         row = await self._row_for(db, subscription_id=subscription_id, customer_id=customer_id, user_id=user_id)
         if row is None:
             raise WebhookUnmatched(f"no subscription row for Stripe subscription {subscription_id}")
@@ -509,6 +610,9 @@ class StripeService:
             logger.warning(f"Ignored stale {stripe_status} for canceled subscription {subscription_id}")
             return row
 
+        if refund:
+            stripe_sub = await self._end_if_refunded(stripe_sub)
+            stripe_status = _get(stripe_sub, "status", "")
         subs = [stripe_sub]
         plan = plan_for_price(subscription_price_id(stripe_sub), self.settings)
         settled = (
@@ -662,11 +766,12 @@ class StripeService:
         ):
             subscription_id = _get(obj, "id")
         elif event_type in ("invoice.payment_failed", "invoice.paid"):
-            subscription_id = _get(obj, "subscription") or _get(
-                _get(_get(obj, "parent", {}), "subscription_details", {}), "subscription"
-            )
+            subscription_id = _invoice_subscription(obj)
             if not subscription_id:
                 return True
+        elif event_type in ("charge.refunded", "refund.created", "refund.updated", "refund.failed"):
+            await self._handle_refund(db, obj)
+            return True
         else:
             logger.debug(f"Unhandled webhook event type: {event_type}")
             return False

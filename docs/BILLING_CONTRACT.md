@@ -11,6 +11,8 @@ Doyle's rulings:
 - **A founder who cancels loses founder pricing** (2026-11-27). This replaces the ruling of 2026-11-14 that founders keep it after cancelling.
 - **Tennis opens first** (2026-12-25). Pro and the bundle go on sale later.
 - **People keep access while Stripe retries a failed card** (2026-12-25).
+- **Sales tax goes on top of the listed price** (2026-12-25).
+- **A full refund ends access** (2026-12-25).
 - **Stripe Managed Payments is the choice** (2026-12-25), if Stripe approves the business. It stays off until everything in its section below is done.
 
 The approved terms text, which the code must match:
@@ -111,13 +113,14 @@ All of these require the Cognito bearer token.
 - **`active`** with a `current_period_end` is active until that time plus `SUBSCRIPTION_GRACE_HOURS` (default 72), so a late renewal webhook doesn't lock out a payer.
 - **`active`** with no period end (the beta auto-grant) keeps its status.
 - **`past_due`** keeps access while Stripe retries the card (`PAST_DUE_GRANTS_ACCESS`, default true). It ends as soon as Stripe cancels the subscription or marks it unpaid.
-  - **The cap is 21 days after the unpaid invoice was made** (`PAST_DUE_ACCESS_DAYS`), in case that last event never reaches us. Stripe's default is up to 8 tries in 2 weeks ([Smart Retries](https://docs.stripe.com/billing/revenue-recovery/smart-retries)), and it redelivers a failed event for up to 3 days. That makes 17, and the rest is slack. **If the retry window in the Dashboard is longer than 2 weeks, raise the cap to at least 5 days more than it.**
+  - **The cap is 21 days after the first unpaid invoice was made** (`PAST_DUE_ACCESS_DAYS`), in case that last event never reaches us. Stripe's default is up to 8 tries in 2 weeks ([Smart Retries](https://docs.stripe.com/billing/revenue-recovery/smart-retries)), and it redelivers a failed event for up to 3 days. That makes 17, and the rest is slack. **If the retry window in the Dashboard is longer than 2 weeks, raise the cap to at least 5 days more than it.**
+  - It counts from the oldest invoice unpaid since the last one they paid, so a new invoice each month does not start it again.
   - It counts from the invoice, not from the period end. When a renewal fails, Stripe has already moved the period to the new one, so the period end would give away an unpaid month, or an unpaid year.
   - While `past_due`, `current_period_end` in the API answers is therefore the day the unpaid renewal was due.
   - **A first payment that never succeeds opens nothing.** A subscription that is past due and was never paid for is stored as `expired`.
 - **`canceled` and `expired`** grant nothing. Stripe's `unpaid` (every retry failed) is stored as `expired` with its plan name kept. It opens nothing until it is paid.
 
-This also changes the legacy `has_premium_access`. A coupon trial whose `trial_ends_at` has passed now reads as inactive, which is the bug fix. That path only affects the NBA game-detail serializer. While the beta grant is on, someone who buys Tennis, or stops, keeps it, because everybody else still has it for free.
+**The NBA game detail** (`has_premium_access`) is part of the beta until Pro is on sale. **From the moment any Pro or bundle plan has a price id, it needs the `pro` product.** The `premium` everyone got at sign-up stops opening it, for old accounts as well as new ones, and so does a `premium` coupon. Until then, someone who buys Tennis, or stops, keeps it, because everybody else still has it for free. A coupon trial past its `trial_ends_at` now reads as inactive, which is a bug fix.
 
 ## Webhooks (`POST /webhooks/stripe`)
 
@@ -125,6 +128,7 @@ This also changes the legacy `has_premium_access`. A coupon trial whose `trial_e
 - `checkout.session.completed` (subscription mode)
 - `customer.subscription.created`, `.updated` and `.deleted`
 - `invoice.paid` and `invoice.payment_failed`
+- `charge.refunded`, `refund.created`, `refund.updated` and `refund.failed`
 
 **How each event is applied:**
 - Every handler re-reads the subscription from Stripe and writes its current state, so replays and out-of-order events converge. That is the idempotency; no event table is needed.
@@ -169,6 +173,21 @@ This also changes the legacy `has_premium_access`. A coupon trial whose `trial_e
 **A body over 256 KiB** is refused with a 413 before the signature is checked. Real events are a few KB.
 
 **When an event can't be applied,** the route answers **500** so Stripe sends it again. **In live mode it keeps trying for up to three days. In a sandbox it tries only three times over a few hours** ([Stripe](https://docs.stripe.com/billing/subscriptions/webhooks)), so in TEST a failure left overnight has to be resent by hand from the Dashboard. That covers an unknown price or a Stripe error. It never answers 200 and drops the event, and an unknown price is never a silent downgrade to free.
+
+## Refunds and disputes
+
+**A full refund ends access** (Doyle, 2026-12-25).
+- **Full** means everything paid for the current period came back, tax included, in one refund or several that add up. If they switched plans during the period, both payments count.
+- A partial refund changes nothing. Neither does a refund for an earlier period.
+- **What happens:** the API cancels the subscription in Stripe at once, with no credit for unused time, so nobody is billed again without having access. The products close, and founder pricing ends as with any other cancellation.
+- **Refunding a duplicate** cancels only that one. The other subscription and founder pricing stay.
+- **Who issued it does not matter.** A refund made by Stripe or Link counts like one of ours.
+- **Only money that went back counts** (`succeeded`). Stripe can hold a refund as pending, for example while our balance is too low, and access lasts until it goes through. Canceling cannot be undone, so it waits until the refund is certain.
+- **Repeats and order do not matter:** each time, the API adds up what Stripe shows now. A refund event that never arrives is found at their next checkout.
+- **A refund that bounces** after it ended access logs `ALERT refund ... did not reach user`. That person has neither the money nor the access. Refund them another way, or start a new subscription for them, with FOUNDER50 if they had founder pricing. A canceled subscription cannot be brought back.
+- **To give money back and let someone keep access,** refund part of it, not all.
+
+**Disputes are not handled yet.** Recommended, for Doyle: when a dispute opens, set the subscription to end at the period end and log an `ALERT`, because charging that card again invites another dispute, but leave access as it is while it is open. When it is lost, treat it as a full refund. When it is won, do nothing more. Until this is built, a disputed payment changes nothing here and the next renewal is still charged, so cancel by hand. With Managed Payments, Stripe answers the dispute for us, but the question of access stays ours.
 
 ## Replacing a price
 
@@ -232,7 +251,7 @@ A founder's account was created before the cutoff, and no paid subscription of t
 - **`PAID_LAUNCH=true`** makes startup refuse to run unless `STRIPE_FOUNDER_COUPON_ID` is set, and `BETA_AUTO_PREMIUM=false` once any Pro or bundle plan has a price. Without the coupon every founder's checkout is refused, and without the second new users would get for free what others pay for. With `APP_ENV=production` it also needs a live Stripe key.
 - **`python -m app.launch_check`** prints PASS/FAIL lines, ids only, and exits non-zero on any failure. It checks:
   - at least one plan is on sale, and each of Tennis, Pro and the bundle has both its monthly and annual price or neither. A plan with no price id is listed as NOT ON SALE, which is not a failure;
-  - every configured price exists, is active and is in the key's mode;
+  - every configured price exists, is active and is in the key's mode, and once Managed Payments is on, has `tax_behavior` `exclusive`;
   - FOUNDER50 is 50% off with duration forever, has no redemption limit, end date or product limit, and has **no active customer-facing promotion code**;
   - every retired price is archived;
   - the Cognito account lookup works, tried on one account it does not name. **Run it with the API's own AWS role** (inside the deployed container), or this line says nothing about production;
@@ -279,8 +298,9 @@ The Stripe account belongs to Predictium LLC (Doyle, 2026-11-13). Its live mode 
   - Pro: $14.99/month and $119.99/year.
   - Tennis: $39.99/month and $349.99/year.
   - Bundle: $44.99/month and $399.99/year.
+  - **`tax_behavior: exclusive` on every price, set when it is created.** Once it is set Stripe does not let it change, so a price made as `inclusive` has to be replaced.
 - **Coupon `FOUNDER50`:** percent_off 50, duration `forever`.
-- **Webhook endpoint:** `https://<api>/webhooks/stripe`, subscribed to the six events listed under Webhooks, with the **snapshot** payload style (not thin): the handler reads the object inside the event.
+- **Webhook endpoint:** `https://<api>/webhooks/stripe`, subscribed to the ten events listed under Webhooks, with the **snapshot** payload style (not thin): the handler reads the object inside the event.
 - **Customer Portal:**
   - cancellation on, **at the end of the billing period**; card updates on, invoices on;
   - plan switching between the six prices (Pro, Tennis and Bundle, monthly and annual);
@@ -300,7 +320,8 @@ The Stripe account belongs to Predictium LLC (Doyle, 2026-11-13). Its live mode 
 |---|---|---|
 | Customers | write | create, and check whether one was deleted |
 | Subscriptions | write | read, list, and cancel on account deletion |
-| Invoices | read | whether a subscription was ever paid |
+| Invoices (and invoice payments) | read | whether a subscription was ever paid, and for which period |
+| Charges and Refunds | read | whether that payment was refunded |
 | Checkout Sessions | write | create, read, list and **expire** |
 | Customer portal | write | open the portal |
 | Prices, Coupons, Promotion Codes | read | `app.launch_check` |
@@ -351,27 +372,26 @@ Managed Payments makes Stripe the merchant of record: it sells to the customer, 
 **2. In Stripe, TEST then live.**
 - Turn Managed Payments on in the Dashboard.
 - Give every product an eligible tax code (see the table).
-- Set `tax_behavior` on every price. It cannot be left to the default: Doyle decides between tax on top and tax included.
+- Set `tax_behavior: exclusive` on every price: tax goes on top (Doyle, 2026-12-25). `app.launch_check` verifies it once the switch is on.
 - Set the support email, the refund preference, the statement descriptor, and the terms and privacy links that Checkout shows. Stripe may refund on its own if we do not answer it within 48 hours.
 - Make the portal configuration as in this contract.
 
 **3. In this API.**
-- Raise the `stripe` floor in `requirements.txt` to 12, the first version on API `2025-03-31.basil`, and give the webhook endpoint that API version or later.
-- Teach `app.launch_check` to verify the tax code and `tax_behavior` of everything on sale.
-- Decide what a full refund does to access, then handle `charge.refunded` if the answer is not "nothing". Stripe can refund without us, and today a refund changes nothing here.
+- Give the webhook endpoint API version `2025-03-31.basil` or later. (`requirements.txt` already asks for stripe-python 12, the first on it.)
+- Teach `app.launch_check` to verify the tax code of every product on sale.
 - Set `STRIPE_MANAGED_PAYMENTS=true`.
 
 **4. On the site.**
-- Prices: say "plus tax" (or "tax included"), and that buyers abroad may be charged in their own currency.
+- Prices: say "plus tax", and that buyers abroad may be charged in their own currency.
 - Before Subscribe: say that the purchase is sold through Link, a Stripe company, and that receipts and the card statement (`LINK.COM*`) come from there.
 - Billing help: payment questions go to Link support, product questions to us. A subscription can also be managed on link.com.
 
 **5. Lines the Terms need** (drafts, for Doyle and a lawyer):
 - Our order process is run by Link, a Stripe company, which is the merchant of record for your purchase. Link's terms apply to the payment.
-- Prices do not include sales tax, VAT or GST. Link adds what applies where you live. (Or: prices include tax.)
+- Prices do not include sales tax, VAT or GST. Link adds what applies where you live.
 - Outside the United States you may be charged in your local currency at a rate shown at checkout.
 - You can cancel on our billing page or on link.com. Either way you keep access to the end of the period you paid for.
-- Refund requests may be made to Link, which can approve them under its own policy.
+- Refund requests may be made to Link, which can approve them under its own policy. If your current period is refunded in full, by us or by Link, your subscription and your access end right away, and founder pricing with them.
 - If a renewal payment fails, we keep your access while the payment is retried. If it still fails, your subscription ends, and founder pricing with it.
 - If you ask Link to delete your data, your subscription is canceled, and founder pricing ends.
 - The privacy policy must name Stripe and Link as receiving the buyer's name, email, billing address and purchase history.
@@ -383,7 +403,7 @@ What it means for each part of the design:
 | part of our design | with Managed Payments |
 |---|---|
 | Checkout Session | We already send none of the parameters it refuses (`automatic_tax`, `payment_method_types`, `customer_update[name]`, `customer_update[address]`, `subscription_data.invoice_settings` and [others](https://docs.stripe.com/payments/managed-payments/update-checkout#remove-unsupported-parameters)). |
-| API version | `2025-03-31.basil` or later. The tests run on stripe-python 17.2, which uses `2026-12-16.endive`. `requirements.txt` still allows versions too old for it, so its floor would have to rise. |
+| API version | `2025-03-31.basil` or later. The tests run on stripe-python 17.2, which uses `2026-12-16.endive`. `requirements.txt` asks for 12.0 or later. |
 | Products | Each needs an [eligible tax code](https://docs.stripe.com/payments/managed-payments/eligibility#eligible-tax-codes). Nearest by description: `txcd_10701401` (website information services, personal use) or `txcd_10103000` (SaaS, personal use). The choice is a tax question, not ours. |
 | Being accepted | Stripe reviews the business and its type first ([eligibility](https://docs.stripe.com/payments/managed-payments/eligibility)). Its page does not mention sports predictions; see step 1. |
 | FOUNDER50, forever | `discounts` is not on the refused list, and no page says coupons work or do not. Check in TEST. |
@@ -392,7 +412,7 @@ What it means for each part of the design:
 | Tax | Added **on top** of the price unless the price says `tax_behavior: inclusive`. The page must say "plus tax". |
 | Prices shown | Adaptive Pricing is always on, so buyers abroad pay in their own currency, not the dollar amount on the page. |
 | Webhooks | The same events. Delayed payment methods would add `checkout.session.async_payment_succeeded` and `async_payment_failed`, which we do not handle. |
-| Refunds | Stripe may refund within 60 days without asking us. A refund alone changes neither access nor founder pricing here. |
+| Refunds | Stripe may refund within 60 days without asking us. A full one ends access here, as if we had made it. |
 | Data deletion | A buyer can ask Stripe to delete their data, which cancels the subscription and so ends founder pricing. |
 | Statement and emails | Both come from Link: the card statement reads `LINK.COM*`. |
 

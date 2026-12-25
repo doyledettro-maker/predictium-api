@@ -446,9 +446,10 @@ def test_pro_and_tennis_bought_separately_open_both(world, monkeypatch, caplog):
     # A failing card on one: it stays open while Stripe retries, then closes,
     # and only that one.
     def failing(days_ago, status="past_due"):
-        made = int(datetime.now(timezone.utc).timestamp()) - days_ago * DAY
+        world.stripe.invoices.clear()
+        world.stripe.bill("sub_2", int(datetime.now(timezone.utc).timestamp()) - days_ago * DAY, status="open")
         post_event(world, monkeypatch, event("customer.subscription.updated", "sub_2"),
-                   {**subs["sub_2"], "status": status, "latest_invoice": {"id": "in_x", "created": made}})
+                   {**subs["sub_2"], "status": status})
         return products()
     assert failing(1) == ["pro", "tennis"]
     until = world.row().current_period_end.replace(tzinfo=timezone.utc) + timedelta(hours=72)
