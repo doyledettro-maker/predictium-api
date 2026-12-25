@@ -54,6 +54,10 @@ class Settings(BaseSettings):
     stripe_tennis_annual_price_id: str = ""
     stripe_bundle_monthly_price_id: str = ""
     stripe_bundle_annual_price_id: str = ""
+    # Prices no longer sold that existing subscribers still pay, as
+    # "plan:price_id" separated by commas. Move an id here when you replace
+    # it above, or its subscribers lose access at their next renewal.
+    stripe_retired_price_ids: str = ""
     # FOUNDER50: percent_off 50, duration forever. Applied server-side to a
     # founder's checkout. Empty refuses a founder's checkout (503) rather than
     # charging them full price. Who is a founder is not a setting: see
@@ -79,6 +83,17 @@ class Settings(BaseSettings):
     # be wrong for paying users: no founder coupon (founders cannot check out)
     # or the beta auto-grant.
     paid_launch: bool = False
+
+    @model_validator(mode="after")
+    def _retired_prices_are_readable(self) -> "Settings":
+        from app.billing_catalog import PLANS, retired_prices  # it imports Settings
+
+        retired = retired_prices(self.stripe_retired_price_ids)
+        for plan in PLANS.values():
+            on_sale = getattr(self, plan.price_setting)
+            if retired.get(on_sale, plan.id) != plan.id:
+                raise ValueError(f"{on_sale} is on sale as {plan.id} and retired as {retired[on_sale]}")
+        return self
 
     @model_validator(mode="after")
     def _paid_launch_is_closed(self) -> "Settings":

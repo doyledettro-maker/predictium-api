@@ -96,7 +96,7 @@ def test_founder_loses_50_percent_after_cancel_and_resubscribe(world, monkeypatc
             stripe_sub(sid="sub_2", created=T0 + 90 * DAY))
     assert world.row().stripe_subscription_id == "sub_2" and founder(world) is False
     world.stripe_subs.clear()
-    world.set_row(status="canceled", plan="free")
+    world.set_row(status="canceled", plan="free", stripe_subscription_id=None)
     assert "discounts" not in buy(world, "bundle_annual")
 
 
@@ -520,6 +520,8 @@ def test_launch_check_reads_real_stripe_objects(settings, monkeypatch):  # noqa:
                         staticmethod(lambda cid, expand: stripe.Coupon.construct_from(coupon, "k")))
     monkeypatch.setattr(stripe.PromotionCode, "list", staticmethod(
         lambda **kw: stripe.ListObject.construct_from({"object": "list", "data": []}, "k")))
+    pool = Pages({"Users": [entry(SUB, LATE)]})
+    monkeypatch.setattr(cognito_accounts, "_lookup_client", lambda: pool)
     monkeypatch.setattr(settings, "stripe_secret_key", "sk_test_dummy")
     monkeypatch.setattr(launch_check, "get_settings", lambda: settings)
     monkeypatch.setattr(settings, "beta_auto_premium", False)
@@ -528,6 +530,11 @@ def test_launch_check_reads_real_stripe_objects(settings, monkeypatch):  # noqa:
     coupon["redeem_by"] = 1798783200  # founders who buy later would be refused
     assert [line for ok, line in launch_check.checks() if not ok] == [
         "FOUNDER50: percent_off=50.0 duration=forever valid=True limits=redeem_by (want none)"]
+    # The Cognito permission is checked too, without naming anyone.
+    pool.pages = [{"Users": []}]
+    lines = list(launch_check.checks())
+    assert [line for ok, line in lines if not ok and "Cognito" in line] and SUB not in repr(lines)
+    assert len(pool.requests) >= 3
 
 
 # --- the row lock, on a real Postgres -----------------------------------------

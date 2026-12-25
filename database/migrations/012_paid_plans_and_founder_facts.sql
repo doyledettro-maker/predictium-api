@@ -10,11 +10,13 @@
 --    the website's CHECK (plan IN ('free','pro','elite')), or 011.
 -- 2. users.signed_up_at and users.paid_subscription_ended_at.
 --
--- RUN THIS BEFORE deploying the API build that carries it. That build reads
+-- RUN THIS BEFORE MERGING the change that carries it: merging to main pushes
+-- the image. That build reads
 -- the two new columns on every signed-in request, so without them every
 -- signed-in request fails. The build before it is not affected by them.
 --
 -- Do not run 011 again after this file: it would put the shorter list back.
+-- To roll the API back, redeploy the previous image and leave this in place.
 --
 -- Safe to rerun, and safe while the API is serving: see 011 for how the
 -- constraint is swapped without a gap or a long lock. If it stops on

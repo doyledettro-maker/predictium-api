@@ -189,5 +189,5 @@ user is used.
 4. On any failure, roll back to a69143f. 011 can stay, because a69143f
    writes the same plan values.
 
-The paid-plans build needs 012 as well, before it is deployed. Never rerun
+The paid-plans build needs 012 as well, before it is merged. Never rerun
 011 after 012 (docs/BILLING_CONTRACT.md).

@@ -76,8 +76,26 @@ def price_id_for(plan_id: str, settings: Settings) -> str:
     return getattr(settings, PLANS[plan_id].price_setting, "") or ""
 
 
+def retired_prices(raw: str) -> Dict[str, str]:
+    """{price id: plan} for prices we no longer sell but people still pay.
+
+    Written "plan:price_id", comma separated. Raises ValueError on anything
+    else, so a typo stops startup instead of locking out subscribers.
+    """
+    found: Dict[str, str] = {}
+    for item in (raw or "").split(","):
+        if not item.strip():
+            continue
+        plan, _, price_id = (part.strip() for part in item.partition(":"))
+        if plan not in PLANS or not price_id:
+            raise ValueError(f"retired price must be plan:price_id with a plan on sale, got {item.strip()!r}")
+        if found.setdefault(price_id, plan) != plan:
+            raise ValueError(f"retired price {price_id} is listed for two plans")
+    return found
+
+
 def plan_for_price(price_id: Optional[str], settings: Settings) -> Optional[str]:
-    """The catalog plan whose configured price is `price_id`, or None.
+    """The catalog plan whose price, current or retired, is `price_id`, or None.
 
     Unconfigured (empty) prices never match, so an empty price id can never
     resolve to a plan.
@@ -87,6 +105,9 @@ def plan_for_price(price_id: Optional[str], settings: Settings) -> Optional[str]
     for plan in PLANS.values():
         if price_id_for(plan.id, settings) == price_id:
             return plan.id
+    retired = retired_prices(settings.stripe_retired_price_ids).get(price_id)
+    if retired:
+        return retired
     legacy = {
         settings.stripe_weekly_price_id: "pro_weekly",
         settings.stripe_monthly_price_id: "pro_monthly",

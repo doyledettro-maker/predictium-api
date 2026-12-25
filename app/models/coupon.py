@@ -35,7 +35,7 @@ class Coupon(Base):
     """
 
     __tablename__ = "coupons"
-    # Mirrors migration 011. A redeemed coupon's plan is copied onto the
+    # Mirrors migration 012. A redeemed coupon's plan is copied onto the
     # subscription, so both columns allow the same values.
     __table_args__ = (CheckConstraint(check_sql(), name="coupons_plan_check"),)
 

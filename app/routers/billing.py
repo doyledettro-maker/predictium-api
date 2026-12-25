@@ -1,13 +1,16 @@
 """Billing and subscription endpoints."""
 
+import asyncio
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
+import stripe
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
-from sqlalchemy import or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import or_, select, text, update
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.billing_catalog import PLANS, PRODUCTS, price_id_for
@@ -17,9 +20,10 @@ from app.dependencies import get_current_user_with_db, get_subscription
 from app.models.coupon import Coupon, CouponRedemption
 from app.models.subscription import Subscription
 from app.models.user import User
+from app.services.billing_lock import BillingBusy, checkout_lock, stripe_slot
 from app.services.cognito_accounts import AccountsUnavailable
 from app.services.founder import founder_or_unknown, is_founder
-from app.services.stripe_service import stripe_service
+from app.services.stripe_service import is_missing, stripe_service
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +106,20 @@ FOUNDER_UNKNOWN = (
     "We couldn't confirm your founder pricing just now, so we haven't started a checkout. "
     "Please try again in a minute."
 )
+CHECKOUT_FAILED = "We couldn't open the checkout just now. You haven't been charged. Please try again in a minute."
+PORTAL_FAILED = "We couldn't open your billing page just now. Please try again in a minute."
+COUPON_BUSY = "Your subscription is being updated right now. Please try again in a minute."
+NO_CUSTOMER = "No Stripe customer found. Please subscribe first."
+
+# Past this a checkout gives up instead of holding its place in line.
+CHECKOUT_SECONDS = 25.0
+
+
+def _try_again(detail: str) -> HTTPException:
+    """Something we depend on is not answering: safe to repeat the request."""
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=detail, headers={"Retry-After": "30"}
+    )
 
 
 def _interval(plan: str) -> Optional[str]:
@@ -232,10 +250,23 @@ async def redeem_coupon(
             detail="You have already redeemed this coupon",
         )
     
-    # Get or create subscription
-    result = await db.execute(
-        select(Subscription).where(Subscription.user_id == user.id)
-    )
+    # Get or create subscription. The row stays locked until the commit, so a
+    # webhook activating a paid plan runs either wholly before this (and the
+    # check below refuses the coupon) or wholly after (and the paid plan wins).
+    if db.bind.dialect.name == "postgresql":
+        await db.execute(text("SET LOCAL lock_timeout = '5s'"))
+    try:
+        result = await db.execute(
+            select(Subscription)
+            .where(Subscription.user_id == user.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    except DBAPIError as e:
+        if getattr(e.orig, "sqlstate", None) != "55P03":  # lock_not_available
+            raise
+        await db.rollback()
+        raise _try_again(COUPON_BUSY)
     subscription = result.scalar_one_or_none()
     
     if not subscription:
@@ -320,9 +351,8 @@ async def create_checkout_session(
         HTTPException(409): the user already holds a paid subscription
             (plan changes go through the customer portal, so nobody is
             billed twice).
-        HTTPException(503): the plan's price is not configured, or we cannot
-            tell right now whether founder pricing applies. Safe to retry;
-            nothing was charged and no checkout was opened.
+        HTTPException(503): the plan's price is not configured, or Stripe or
+            Cognito is not answering. Safe to retry; nothing was charged.
     """
     if request.plan not in PLANS:
         raise HTTPException(
@@ -336,58 +366,80 @@ async def create_checkout_session(
             detail="This plan is not on sale yet",
         )
 
+    # Give the connection back before waiting for a turn.
+    await db.commit()
+    try:
+        async with checkout_lock(db, user.id):
+            url = await _open_checkout(db, user, request.plan, price_id)
+    except AccountsUnavailable:
+        raise _try_again(FOUNDER_UNKNOWN)
+    except BillingBusy as e:
+        logger.warning(f"Checkout not opened: {e}")
+        raise _try_again(CHECKOUT_FAILED)
+    except stripe.StripeError as e:
+        logger.error(f"Checkout not opened: {type(e).__name__} code={getattr(e, 'code', None)}")
+        raise _try_again(CHECKOUT_FAILED)
+    logger.info(f"Checkout created for plan={request.plan}")
+    return {"url": url, "checkout_url": url}
+
+
+async def _open_checkout(db: AsyncSession, user: User, plan: str, price_id: str) -> str:
+    """One user's checkout, start to finish. Runs under checkout_lock."""
+    started = time.monotonic()
     subscription = (
-        await db.execute(select(Subscription).where(Subscription.user_id == user.id))
+        await db.execute(
+            select(Subscription)
+            .where(Subscription.user_id == user.id)
+            .execution_options(populate_existing=True)
+        )
     ).scalar_one_or_none()
     if subscription is None:
         subscription = Subscription(user_id=user.id, plan="free", status="active")
         db.add(subscription)
-        await db.flush()
-    elif subscription.has_live_stripe_subscription:
-        # Keyed on a live Stripe subscription, not on access: a past_due card
-        # is still billed, so a second checkout would charge twice.
+    old_customer = subscription.stripe_customer_id
+    await db.commit()
+
+    # Close what could still be paid, THEN ask Stripe what this user has. In
+    # the other order a tab that pays in between would go unseen.
+    if old_customer:
+        await asyncio.to_thread(stripe_service.expire_open_checkouts, old_customer)
+    state = await stripe_service.sync_customer(db, user.id)
+    if state.live:
+        # Keyed on what Stripe may still charge, not on access: a second
+        # checkout beside a failing card would charge twice.
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=ALREADY_SUBSCRIBED)
 
-    if subscription.stripe_customer_id and await stripe_service.has_live_subscription(
-        db, user.id, subscription.stripe_customer_id
-    ):
-        # Our row can lag a webhook or have been overwritten; Stripe cannot.
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=ALREADY_SUBSCRIBED)
-
-    # After the check above, which records a subscription that has ended.
-    try:
-        founder = await is_founder(db, user.id)
-    except AccountsUnavailable:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=FOUNDER_UNKNOWN,
-            headers={"Retry-After": "30"},
-        )
+    # After the sync, which records a paid subscription that has ended.
+    founder = await is_founder(db, user.id)
     if founder and not settings.stripe_founder_coupon_id:
         logger.error("ALERT founder checkout refused: STRIPE_FOUNDER_COUPON_ID is not set")
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=FOUNDER_UNKNOWN)
+        raise _try_again(FOUNDER_UNKNOWN)
 
-    if not subscription.stripe_customer_id:
-        subscription.stripe_customer_id = await stripe_service.create_customer(
-            email=user.email,
-            user_id=str(user.id),
+    customer_id = state.customer_id
+    if not customer_id:
+        customer_id = await stripe_service.create_customer(
+            email=user.email, user_id=str(user.id), replaces=old_customer
+        )
+        await db.execute(
+            update(Subscription).where(Subscription.user_id == user.id).values(stripe_customer_id=customer_id)
         )
         await db.commit()
 
-    url = await stripe_service.create_checkout_session(
-        customer_id=subscription.stripe_customer_id,
+    if time.monotonic() - started > CHECKOUT_SECONDS:
+        raise BillingBusy("Stripe is slow")
+    return await stripe_service.create_checkout_session(
+        customer_id=customer_id,
         price_id=price_id,
-        plan_id=request.plan,
+        plan_id=plan,
         user_id=str(user.id),
         founder=founder,
     )
-    logger.info(f"Checkout created for plan={request.plan}")
-    return {"url": url, "checkout_url": url}
 
 
 @router.post("/create-portal-session", response_model=PortalSessionResponse)
 async def create_portal_session(
     subscription: Subscription = Depends(get_subscription),
+    db: AsyncSession = Depends(get_db),
 ) -> Dict[str, str]:
     """
     Create a Stripe Customer Portal session (change plan, update card,
@@ -395,12 +447,19 @@ async def create_portal_session(
     sends no URL, and any body it sends is ignored.
 
     Raises:
-        HTTPException(400): the user has no Stripe customer yet.
+        HTTPException(400): the user has no Stripe customer.
+        HTTPException(503): Stripe is not answering. Safe to retry.
     """
     if not subscription.stripe_customer_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No Stripe customer found. Please subscribe first.",
-        )
-    url = await stripe_service.create_portal_session(customer_id=subscription.stripe_customer_id)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=NO_CUSTOMER)
+    await db.commit()  # give the connection back while Stripe answers
+    try:
+        async with stripe_slot():
+            url = await stripe_service.create_portal_session(customer_id=subscription.stripe_customer_id)
+    except (stripe.StripeError, BillingBusy) as e:
+        if isinstance(e, stripe.StripeError) and is_missing(e):
+            # Deleted in Stripe. Their next checkout makes a new customer.
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=NO_CUSTOMER)
+        logger.error(f"Portal not opened: {type(e).__name__} code={getattr(e, 'code', None)}")
+        raise _try_again(PORTAL_FAILED)
     return {"url": url, "portal_url": url}

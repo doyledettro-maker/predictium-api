@@ -40,7 +40,7 @@ class Subscription(Base):
     """
 
     __tablename__ = "subscriptions"
-    # Mirrors migration 011, so tests on a create_all schema enforce it too.
+    # Mirrors migration 012, so tests on a create_all schema enforce it too.
     __table_args__ = (CheckConstraint(check_sql(), name="subscriptions_plan_check"),)
 
     id: Mapped[uuid.UUID] = mapped_column(

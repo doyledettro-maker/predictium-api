@@ -20,16 +20,17 @@ order events arrive in, and written once to users.paid_subscription_ended_at.
 """
 
 import asyncio
+import hashlib
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 
 import stripe
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.billing_catalog import plan_for_price
+from app.billing_catalog import plan_for_price, plan_products
 from app.config import get_settings
 from app.models.subscription import Subscription
 from app.models.user import User
@@ -52,7 +53,20 @@ class WebhookUnmatched(Exception):
     """
 
 
+# Stripe may still charge these, so they forbid a second checkout.
 LIVE_STRIPE_STATUSES = ("trialing", "active", "past_due", "unpaid")
+# Of those, the ones in good standing.
+GOOD_STRIPE_STATUSES = ("trialing", "active")
+
+# Stripe's client waits 80 seconds by default. Someone is waiting on ours.
+STRIPE_TIMEOUT_SECONDS = 10
+
+
+class CustomerState(NamedTuple):
+    """What Stripe says about one of our users."""
+
+    live: bool  # Stripe is billing or retrying a subscription of theirs
+    customer_id: Optional[str]  # None: they need a (new) Stripe customer
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -72,6 +86,11 @@ def subscription_price_id(stripe_sub: Any) -> Optional[str]:
     return _get(_get(items[0], "price", {}), "id")
 
 
+def is_missing(e: stripe.StripeError) -> bool:
+    """Stripe has no such object (deleted there, or never in this mode)."""
+    return isinstance(e, stripe.InvalidRequestError) and getattr(e, "code", None) == "resource_missing"
+
+
 def _is_live(stripe_sub: Any) -> bool:
     return _get(stripe_sub, "status") in LIVE_STRIPE_STATUSES
 
@@ -89,7 +108,9 @@ STATUS_MAP = {
     "trialing": "trialing",
     "active": "active",
     "past_due": "past_due",
-    "unpaid": "past_due",
+    # Every retry failed. It can still be paid, so its plan stays on the row,
+    # but it opens nothing, whatever PAST_DUE_GRANTS_ACCESS says.
+    "unpaid": "expired",
     "canceled": "canceled",
     "incomplete": "expired",
     "incomplete_expired": "expired",
@@ -108,11 +129,22 @@ class StripeService:
     def __init__(self):
         self.settings = get_settings()
         stripe.api_key = self.settings.stripe_secret_key
+        stripe.max_network_retries = 1
+        stripe.default_http_client = stripe.new_default_http_client(timeout=STRIPE_TIMEOUT_SECONDS)
 
-    async def create_customer(self, email: str, user_id: str) -> str:
-        """Create a Stripe customer and return its id."""
+    async def create_customer(self, email: str, user_id: str, replaces: Optional[str] = None) -> str:
+        """Create a Stripe customer and return its id.
+
+        The idempotency key makes a repeat of the same request return the same
+        customer. It names the one being replaced, because Stripe would
+        otherwise answer a replacement with the deleted original.
+        """
+        same = hashlib.sha256(f"{user_id}|{replaces or 'first'}|{email}".encode()).hexdigest()
         customer = await asyncio.to_thread(
-            stripe.Customer.create, email=email, metadata={"user_id": user_id}
+            stripe.Customer.create,
+            email=email,
+            metadata={"user_id": user_id},
+            idempotency_key=f"customer-{same[:40]}",
         )
         logger.info(f"Created Stripe customer: {customer.id}")
         return customer.id
@@ -164,8 +196,17 @@ class StripeService:
             return list(page.auto_paging_iter())
         except stripe.InvalidRequestError as e:
             # A customer deleted in Stripe: their subscriptions ended with it.
-            if getattr(e, "code", None) == "resource_missing":
+            if is_missing(e):
                 return []
+            raise
+
+    def customer_exists(self, customer_id: str) -> bool:
+        """A deleted customer still reads back, marked deleted."""
+        try:
+            return not _get(stripe.Customer.retrieve(customer_id), "deleted", False)
+        except stripe.InvalidRequestError as e:
+            if is_missing(e):
+                return False
             raise
 
     def was_paid_for(self, subscription_id: str) -> bool:
@@ -205,49 +246,90 @@ class StripeService:
     async def record_lapse(self, db: AsyncSession, user_id: uuid.UUID, subs: List[Any]) -> None:
         """Persist the end of a paid subscription on the user: once, for good.
         The caller commits."""
-        lapsed = await asyncio.to_thread(self.lapsed_at, subs)
-        if lapsed is None:
+        if not any(_get(s, "status") == "canceled" for s in subs):
             return
+        lapsed = await asyncio.to_thread(self.lapsed_at, subs)
+        if lapsed is not None:
+            await self._mark_ended(db, user_id, lapsed)
+
+    async def _mark_ended(self, db: AsyncSession, user_id: uuid.UUID, when: datetime) -> None:
         done = await db.execute(
             update(User)
             .where(User.id == user_id, User.paid_subscription_ended_at.is_(None))
-            .values(paid_subscription_ended_at=lapsed)
+            .values(paid_subscription_ended_at=when)
             .execution_options(synchronize_session=False)
         )
         if done.rowcount:
             logger.info(f"Paid subscription ended for user {user_id}: founder pricing no longer applies")
 
-    async def has_live_subscription(self, db: AsyncSession, user_id: uuid.UUID, customer_id: str) -> bool:
-        """Whether Stripe is still billing or retrying this customer.
+    async def sync_customer(self, db: AsyncSession, user_id: uuid.UUID) -> CustomerState:
+        """Bring the user's row in line with Stripe, whatever webhooks we got.
 
-        Asked of Stripe itself at checkout, because our row can lag a webhook;
-        the row alone is not proof of "no subscription". For the same reason
-        an ended one is recorded here too, so a founder cannot resubscribe at
-        half price just because the `deleted` event is late.
+        Checkout runs this first. It heals a lost `deleted` (which would refuse
+        them a checkout for good) and a lost `completed` (which would leave a
+        payer with nothing), and records the end of a paid subscription that
+        no event told us about.
         """
-        subs = await asyncio.to_thread(self.customer_subscriptions, customer_id)
-        if any(_is_live(s) for s in subs):
-            return True
+        row = await self._locked_row(db, Subscription.user_id, user_id)
+        if row is None or not (row.stripe_customer_id or row.stripe_subscription_id):
+            await db.commit()
+            return CustomerState(False, None)
+
+        customer_id, followed = row.stripe_customer_id, row.stripe_subscription_id
+        subs: List[Any] = []
+        if customer_id:
+            exists = await asyncio.to_thread(self.customer_exists, customer_id)
+            subs = await asyncio.to_thread(self.customer_subscriptions, customer_id)
+            if not exists:
+                logger.warning(f"Stripe customer {customer_id} is gone; the user gets a new one")
+                customer_id = None
+        if followed and followed not in [s["id"] for s in subs]:
+            # Not listed when its customer was deleted, but still readable.
+            try:
+                subs.append(await asyncio.to_thread(self.retrieve_subscription, followed))
+            except stripe.InvalidRequestError as e:
+                if not is_missing(e):
+                    raise
+                if row.has_live_stripe_subscription:
+                    # We saw it running and Stripe has no trace of it, so it
+                    # is over. Founder pricing ends with it.
+                    logger.error(f"ALERT Stripe has no record of {followed}, which our row said was live")
+                    row.plan, row.status = "free", "canceled"
+                    await self._mark_ended(db, user_id, datetime.now(timezone.utc))
+
         await self.record_lapse(db, user_id, subs)
+        try:
+            self._settle(row, subs)
+        except WebhookNotApplied as e:
+            # Still billed, so still no second checkout.
+            logger.error(f"ALERT live subscription not applied: {e}")
         await db.commit()
-        return False
+        return CustomerState(any(_is_live(s) for s in subs), customer_id)
 
     def expire_open_checkouts(self, customer_id: str) -> int:
-        """Expire every still-open Checkout Session for the customer, so only
-        the newest one can complete. Two tabs can no longer both pay."""
-        sessions = stripe.checkout.Session.list(customer=customer_id, status="open", limit=20)
-        n = 0
-        for s in _get(sessions, "data", []):
-            stripe.checkout.Session.expire(s["id"])
-            n += 1
-        return n
+        """Close every Checkout Session the customer could still pay, so only
+        the next one can complete. Returns how many were open."""
+        try:
+            open_sessions = list(
+                stripe.checkout.Session.list(customer=customer_id, status="open", limit=100).auto_paging_iter()
+            )
+        except stripe.InvalidRequestError as e:
+            if is_missing(e):
+                return 0
+            raise
+        for s in open_sessions:
+            try:
+                stripe.checkout.Session.expire(s["id"])
+            except stripe.InvalidRequestError:
+                # Paid or expired since we listed it: Stripe refuses, and that
+                # is fine. The sync that follows sees the subscription. One
+                # that is somehow still open could be paid, so stop there.
+                if _get(stripe.checkout.Session.retrieve(s["id"]), "status") == "open":
+                    raise
+        return len(open_sessions)
 
     async def create_checkout_session(self, **kwargs: Any) -> str:
-        """Create a Checkout Session and return its URL (expiring any older
-        open session for the same customer first)."""
-        expired = await asyncio.to_thread(self.expire_open_checkouts, kwargs["customer_id"])
-        if expired:
-            logger.info(f"Expired {expired} open checkout session(s) for {kwargs['customer_id']}")
+        """Create a Checkout Session and return its URL."""
         session = await asyncio.to_thread(
             stripe.checkout.Session.create, **self.checkout_session_params(**kwargs)
         )
@@ -281,6 +363,20 @@ class StripeService:
         truth; isolated so tests can stub it)."""
         return stripe.Subscription.retrieve(subscription_id)
 
+    async def _locked_row(self, db: AsyncSession, column: Any, value: Any) -> Optional[Subscription]:
+        # stripe_customer_id is not unique in the schema; never raise on a
+        # duplicate, take the most recently updated row.
+        return (
+            await db.execute(
+                select(Subscription)
+                .where(column == value)
+                .order_by(Subscription.updated_at.desc())
+                .limit(1)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalars().first()
+
     async def _row_for(
         self,
         db: AsyncSession,
@@ -300,25 +396,12 @@ class StripeService:
             uid = uuid.UUID(str(user_id)) if user_id else None
         except ValueError:
             uid = None
-        # stripe_customer_id is not unique in the schema; never raise on a
-        # duplicate, take the most recently updated row.
         for column, value in (
             (Subscription.stripe_subscription_id, subscription_id),
             (Subscription.stripe_customer_id, customer_id),
             (Subscription.user_id, uid),
         ):
-            if not value:
-                continue
-            row = (
-                await db.execute(
-                    select(Subscription)
-                    .where(column == value)
-                    .order_by(Subscription.updated_at.desc())
-                    .limit(1)
-                    .with_for_update()
-                    .execution_options(populate_existing=True)
-                )
-            ).scalars().first()
+            row = await self._locked_row(db, column, value) if value else None
             if row:
                 return row
         return None
@@ -347,57 +430,68 @@ class StripeService:
             return row
 
         subs = [stripe_sub]
-        if stripe_status == "canceled":
+        if stripe_status not in GOOD_STRIPE_STATUSES or (row.has_live_stripe_subscription and not own):
+            # This event alone does not say what the user is entitled to: they
+            # may have another subscription that is fine. Look at all of them.
             for cid in {c for c in (customer_id, row.stripe_customer_id) if c}:
                 listed = await asyncio.to_thread(self.customer_subscriptions, cid)
-                subs += [s for s in listed if s["id"] != subscription_id]
+                subs += [s for s in listed if s["id"] not in [known["id"] for known in subs]]
             await self.record_lapse(db, row.user_id, subs)
+        self._settle(row, subs)
+        await db.commit()
+        logger.info(
+            f"Synced {stripe_status} {subscription_id}: row follows {row.stripe_subscription_id} "
+            f"plan={row.plan} status={row.status}"
+        )
+        return row
 
-        # One row per user, many subscriptions over a lifetime. One that has
-        # ended, or never started (an abandoned or declined first payment),
-        # only ever changes the row that follows it. A late `deleted` for an
-        # old sub_1 must never lock out the sub_2 payer.
-        if not _is_live(stripe_sub) and not own:
-            await db.commit()
-            logger.info(f"Row not changed by {stripe_status} {subscription_id}")
-            return row
+    def _settle(self, row: Subscription, subs: List[Any]) -> None:
+        """Write the subscription this user's access comes from onto the row.
 
-        # The row's own subscription ended while another is still billing (a
-        # duplicate canceled by hand): follow the one that is left.
-        if stripe_status == "canceled":
-            others = [s for s in subs if _is_live(s)]
-            others.sort(key=lambda s: _get(s, "status") not in ("active", "trialing"))
-            if others:
-                stripe_sub = others[0]
-                subscription_id = stripe_sub["id"]
-                customer_id = _get(stripe_sub, "customer") or customer_id
-                stripe_status = _get(stripe_sub, "status", "")
-        elif row.stripe_subscription_id and not own and row.has_live_stripe_subscription:
-            logger.error(
-                f"ALERT two live Stripe subscriptions for one user: {row.stripe_subscription_id} and "
-                f"{subscription_id}; the row now follows the newer event. Refund or cancel one by hand."
+        One row per user, many subscriptions over a lifetime. One that is live
+        and in good standing always wins, so neither a late `deleted` for an
+        old one nor a duplicate whose card fails can lock out a payer. With
+        nothing live, only the subscription the row already follows may change
+        it: one that never started (an abandoned or declined first payment)
+        changes nothing.
+        """
+
+        def standing(sub: Any) -> tuple:
+            plan = plan_for_price(subscription_price_id(sub), self.settings)
+            return (
+                _get(sub, "status") in GOOD_STRIPE_STATUSES,
+                plan is not None,
+                _get(sub, "status") == "past_due",
+                len(plan_products(plan)),
+                sub["id"] == row.stripe_subscription_id,
+                _get(sub, "created", 0),
             )
 
-        status = STATUS_MAP.get(stripe_status, "expired")
-        if status in ("trialing", "active", "past_due"):
-            price_id = subscription_price_id(stripe_sub)
+        live = sorted((s for s in subs if _is_live(s)), key=standing, reverse=True)
+        if len(live) > 1:
+            logger.error(
+                f"ALERT {len(live)} live Stripe subscriptions for one user: {', '.join(s['id'] for s in live)}; "
+                "the row follows the first. Refund or cancel the others by hand."
+            )
+        followed = [s for s in subs if s["id"] == row.stripe_subscription_id]
+        if not live and not followed:
+            return
+        sub = live[0] if live else followed[0]
+        if live:
+            price_id = subscription_price_id(sub)
             plan = plan_for_price(price_id, self.settings)
             if plan is None:
-                # A price we do not sell is a configuration error, never a
+                # A price we do not know is a configuration error, never a
                 # silent downgrade: raise so Stripe retries while it is fixed.
-                raise WebhookNotApplied(f"unknown price id {price_id} on {subscription_id}")
+                raise WebhookNotApplied(f"unknown price id {price_id} on {sub['id']}")
             row.plan = plan
         else:
             row.plan = "free"
-        row.status = status
-        row.stripe_subscription_id = subscription_id
-        if customer_id:
-            row.stripe_customer_id = customer_id
-        row.current_period_end = period_end(stripe_sub)
-        row.trial_ends_at = _ts(_get(stripe_sub, "trial_end"))
-        await db.commit()
-        logger.info(f"Synced subscription {subscription_id}: plan={row.plan} status={row.status}")
-        return row
+        row.status = STATUS_MAP.get(_get(sub, "status", ""), "expired")
+        row.stripe_subscription_id = sub["id"]
+        row.stripe_customer_id = _get(sub, "customer") or row.stripe_customer_id
+        row.current_period_end = period_end(sub)
+        row.trial_ends_at = _ts(_get(sub, "trial_end"))
 
     async def handle_event(self, event: Dict[str, Any], db: AsyncSession) -> bool:
         """Apply one webhook event. Returns False for an event type we do not

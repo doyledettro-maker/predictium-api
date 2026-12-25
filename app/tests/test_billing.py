@@ -7,6 +7,8 @@ here is the one the frontend's /billing page and claims routes will call.
 """
 
 import asyncio
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -16,6 +18,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from app import billing_catalog as catalog
 from app.config import get_settings
@@ -26,8 +29,6 @@ from app.models.subscription import Subscription
 from app.models.user import User
 from app.routers import billing as billing_router
 from app.routers import webhooks as webhooks_router
-import importlib
-svc_module = importlib.import_module("app.services.stripe_service")
 from app.services import cognito_accounts, founder as founder_module
 from app.services.stripe_fields import period_end
 from app.services.stripe_service import STATUS_MAP, stripe_service
@@ -195,13 +196,117 @@ class FakePool:
             for sub, at in self.accounts.items() if sub == wanted]}
 
 
+def missing(what):
+    return stripe.InvalidRequestError(f"No such {what}", "id", code="resource_missing")
+
+
+class FakeStripe:
+    """Stripe's own record, answering through the real SDK's objects.
+
+    A checkout stays payable until it is paid or expired, a paid one makes a
+    live subscription, and a repeated idempotency key returns the first
+    customer, as Stripe does. `slow` seconds pass inside every call.
+    """
+
+    def __init__(self, monkeypatch, calls):
+        self.calls, self.slow, self.lock = calls, 0.0, threading.Lock()
+        self.subs, self.paid = {}, set()  # subscriptions by id; ids with a paid invoice
+        self.sessions, self.deleted, self.keys, self.customers = {}, set(), {}, 0
+        for target, name in (
+            (stripe.Subscription, "list"), (stripe.Subscription, "retrieve"), (stripe.Invoice, "list"),
+            (stripe.Customer, "create"), (stripe.Customer, "retrieve"),
+            (stripe.checkout.Session, "create"), (stripe.checkout.Session, "list"),
+            (stripe.checkout.Session, "expire"), (stripe.checkout.Session, "retrieve"),
+            (stripe.billing_portal.Session, "create"),
+        ):
+            kind = "portal" if target is stripe.billing_portal.Session else target.__name__.lower()
+            monkeypatch.setattr(target, name, staticmethod(self._timed(getattr(self, f"{kind}_{name}"))))
+
+    def _timed(self, call):
+        def answer(*args, **kw):
+            time.sleep(self.slow)
+            with self.lock:
+                return call(*args, **kw)
+        return answer
+
+    @staticmethod
+    def _page(items):
+        return SimpleNamespace(auto_paging_iter=lambda: iter(items))
+
+    def open(self):
+        return [sid for sid, s in self.sessions.items() if s["status"] == "open"]
+
+    def pay(self, session_id):
+        """The buyer finishes this checkout on Stripe's page."""
+        session = self.sessions[session_id]
+        assert session["status"] == "open"
+        session["status"] = "complete"
+        sid = f"sub_{session_id}"
+        self.subs[sid] = stripe_sub(sid=sid, price=session["price"], customer=session["customer"])
+        self.paid.add(sid)
+        return sid
+
+    def subscription_list(self, customer, status, limit):
+        assert status == "all"
+        if customer in self.deleted:
+            raise missing("customer")
+        return self._page([_obj(d) for d in self.subs.values() if d["customer"] == customer])
+
+    def subscription_retrieve(self, sid):
+        if sid not in self.subs:
+            raise missing("subscription")
+        return _obj(self.subs[sid])
+
+    def invoice_list(self, subscription, status, limit):
+        assert status == "paid"
+        data = [{"id": "in_1", "total": 749}] if subscription in self.paid else []
+        return stripe.ListObject.construct_from({"object": "list", "data": data}, "sk_test_dummy")
+
+    def customer_create(self, email, metadata, idempotency_key):
+        if idempotency_key not in self.keys:
+            self.customers += 1
+            self.keys[idempotency_key] = f"cus_{self.customers}"
+            self.calls.append(("customer", email, metadata["user_id"]))
+        return stripe.Customer.construct_from({"id": self.keys[idempotency_key]}, "sk_test_dummy")
+
+    def customer_retrieve(self, cid):
+        return stripe.Customer.construct_from({"id": cid, "deleted": cid in self.deleted or None}, "sk_test_dummy")
+
+    def session_create(self, **params):
+        if params["customer"] in self.deleted:
+            raise missing("customer")
+        self.calls.append(("checkout", params))
+        sid = f"cs_{len(self.sessions) + 1}"
+        self.sessions[sid] = {"id": sid, "status": "open", "customer": params["customer"],
+                              "price": params["line_items"][0]["price"]}
+        return SimpleNamespace(id=sid, url=f"https://checkout.stripe.com/c/pay/{sid}")
+
+    def session_list(self, customer, status, limit):
+        return self._page([stripe.checkout.Session.construct_from(dict(s), "sk_test_dummy")
+                           for s in self.sessions.values() if s["customer"] == customer and s["status"] == status])
+
+    def session_expire(self, sid):
+        if self.sessions[sid]["status"] != "open":
+            raise stripe.InvalidRequestError("Only Checkout Sessions with a status of open can be expired", "id")
+        self.sessions[sid]["status"] = "expired"
+
+    def session_retrieve(self, sid):
+        return stripe.checkout.Session.construct_from(dict(self.sessions[sid]), "sk_test_dummy")
+
+    def portal_create(self, **params):
+        if params["customer"] in self.deleted:
+            raise missing("customer")
+        self.calls.append(("portal", params))
+        return SimpleNamespace(url="https://billing.stripe.com/p/session/1")
+
+
 class World:
     """An app with the billing and webhook routers over in-memory SQLite."""
 
     sub = SUB
 
-    def __init__(self, monkeypatch, settings, user_created_at=NOW, cognito_created_at=None):
-        self.engine = create_async_engine("sqlite+aiosqlite://")
+    def __init__(self, monkeypatch, settings, user_created_at=NOW, cognito_created_at=None, url=None):
+        self.engine = create_async_engine(url, poolclass=NullPool) if url else create_async_engine("sqlite+aiosqlite://")
         self.maker = async_sessionmaker(self.engine, expire_on_commit=False)
         self.run(self._create())
         self.user = self.run(self._user(user_created_at))
@@ -220,51 +325,13 @@ class World:
                 return (await session.execute(select(User).where(User.id == self.user.id))).scalar_one()
 
         app.dependency_overrides[get_db] = _db
+        self.app = app
         app.dependency_overrides[get_current_user_with_db] = _me
         self.client = TestClient(app)
 
-        async def create_customer(email, user_id):
-            self.calls.append(("customer", email, user_id))
-            return "cus_1"
-
-        def session_create(**params):
-            self.calls.append(("checkout", params))
-            return SimpleNamespace(id="cs_1", url="https://checkout.stripe.com/c/pay/cs_1")
-
-        def portal_create(**params):
-            self.calls.append(("portal", params))
-            return SimpleNamespace(url="https://billing.stripe.com/p/session/1")
-
-        monkeypatch.setattr(stripe_service, "create_customer", create_customer)
-        monkeypatch.setattr(svc_module.stripe.checkout.Session, "create", staticmethod(session_create))
-        monkeypatch.setattr(svc_module.stripe.billing_portal.Session, "create", staticmethod(portal_create))
         monkeypatch.setattr(stripe_service, "settings", settings)
-        self.expired = []
-        monkeypatch.setattr(stripe_service, "expire_open_checkouts", lambda cid: self.expired.append(cid) or 0)
-
-        # Stripe's own record, as the real SDK's objects: subscriptions by id,
-        # and the ids that have a paid invoice.
-        self.stripe_subs = {}
-        self.paid = set()
-
-        def sub_list(customer, status, limit):
-            assert status == "all"
-            subs = [_obj(d) for d in self.stripe_subs.values() if d["customer"] == customer]
-            return SimpleNamespace(auto_paging_iter=lambda: iter(subs))
-
-        def sub_retrieve(sid):
-            if sid not in self.stripe_subs:
-                raise stripe.InvalidRequestError("No such subscription", "id", code="resource_missing")
-            return _obj(self.stripe_subs[sid])
-
-        def invoice_list(subscription, status, limit):
-            assert status == "paid"
-            data = [{"id": "in_1", "total": 749}] if subscription in self.paid else []
-            return stripe.ListObject.construct_from({"object": "list", "data": data}, "sk_test_dummy")
-
-        monkeypatch.setattr(svc_module.stripe.Subscription, "list", staticmethod(sub_list))
-        monkeypatch.setattr(svc_module.stripe.Subscription, "retrieve", staticmethod(sub_retrieve))
-        monkeypatch.setattr(svc_module.stripe.Invoice, "list", staticmethod(invoice_list))
+        self.stripe = FakeStripe(monkeypatch, self.calls)
+        self.stripe_subs, self.paid = self.stripe.subs, self.stripe.paid
 
         # Cognito: a synthetic pool holding this one account.
         self.pool = FakePool({self.sub: cognito_created_at} if cognito_created_at else {})
@@ -276,6 +343,8 @@ class World:
 
     async def _create(self):
         async with self.engine.begin() as conn:
+            if conn.dialect.name == "postgresql":
+                await conn.run_sync(Base.metadata.drop_all)
             await conn.run_sync(Base.metadata.create_all)
 
     async def _user(self, created_at):
@@ -367,6 +436,7 @@ def test_checkout_refusals(world, settings, monkeypatch):
     assert world.client.post("/billing/create-checkout-session", json={"priceId": "x", "mode": "payment"}).status_code == 422
     monkeypatch.setattr(settings, "stripe_tennis_monthly_price_id", "")
     assert world.client.post("/billing/create-checkout-session", json={"plan": "tennis_monthly"}).status_code == 503
+    world.stripe_subs["sub_9"] = stripe_sub(sid="sub_9")
     world.set_row(plan="pro_monthly", status="active", stripe_subscription_id="sub_9",
                   current_period_end=datetime.now(timezone.utc) + timedelta(days=10))
     r = world.client.post("/billing/create-checkout-session", json={"plan": "bundle_monthly"})
@@ -518,6 +588,23 @@ def test_every_stripe_status_maps_to_an_internal_one():
     assert STATUS_MAP["incomplete"] == "expired"
 
 
+def test_unpaid_opens_nothing_even_when_past_due_does(world, settings, monkeypatch):
+    # Stripe has given up retrying. The subscription still exists, so no
+    # second checkout, but it opens nothing until it is paid.
+    monkeypatch.setattr(settings, "past_due_grants_access", True)
+    live_row(world, sid="sub_1", plan="pro_monthly")
+    event = {"id": "evt_u", "type": "customer.subscription.updated",
+             "data": {"object": {"id": "sub_1", "customer": "cus_1"}}}
+    assert post_event(world, monkeypatch, event, stripe_sub(status="past_due")).status_code == 200
+    assert world.client.get("/billing/entitlements").json()["products"] == ["pro"]
+    assert post_event(world, monkeypatch, event, stripe_sub(status="unpaid")).status_code == 200
+    got = world.client.get("/billing/entitlements").json()
+    assert (got["products"], got["paid"], got["status"]) == ([], False, "expired")
+    assert world.client.post("/billing/create-checkout-session", json={"plan": "pro_monthly"}).status_code == 409
+    assert post_event(world, monkeypatch, event, stripe_sub(status="active")).status_code == 200
+    assert world.client.get("/billing/entitlements").json()["products"] == ["pro"]
+
+
 def test_signup_auto_premium_flag(monkeypatch, settings):
     from app.config import Settings
     from app.dependencies import get_current_user_with_db as first_login
@@ -567,9 +654,11 @@ def test_a_new_live_subscription_takes_over_a_dead_row(world, monkeypatch):
 
 def test_the_409_holds_for_past_due_and_for_what_stripe_says(world):
     live_row(world, plan="pro_monthly", status="past_due")
+    world.stripe_subs["sub_2"] = stripe_sub(sid="sub_2", status="past_due")
     r = world.client.post("/billing/create-checkout-session", json={"plan": "bundle_monthly"})
     assert r.status_code == 409
     # The row says nothing is live (lagged or overwritten); Stripe says sub_7 is.
+    world.stripe_subs.clear()
     world.set_row(stripe_subscription_id=None, plan="premium", status="active")
     world.stripe_subs["sub_7"] = stripe_sub(sid="sub_7")
     assert world.client.post("/billing/create-checkout-session", json={"plan": "pro_monthly"}).status_code == 409
@@ -579,7 +668,8 @@ def test_the_409_holds_for_past_due_and_for_what_stripe_says(world):
 def test_a_new_checkout_expires_the_older_open_one(world):
     world.set_row(stripe_customer_id="cus_1")
     assert world.client.post("/billing/create-checkout-session", json={"plan": "pro_monthly"}).status_code == 200
-    assert world.expired == ["cus_1"]
+    assert world.client.post("/billing/create-checkout-session", json={"plan": "bundle_annual"}).status_code == 200
+    assert world.stripe.sessions["cs_1"]["status"] == "expired" and world.stripe.open() == ["cs_2"]
 
 
 def test_coupon_cannot_overwrite_a_paying_row(world):

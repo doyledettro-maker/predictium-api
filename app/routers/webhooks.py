@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.database import get_db
 from app.services.account_deletion import LateCancelFailed
+from app.services.billing_lock import stripe_slot
 from app.services.stripe_fields import field
 from app.services.stripe_service import WebhookUnmatched, stripe_service
 
@@ -101,7 +102,8 @@ async def handle_stripe_webhook(
     # subscription from Stripe), so a retry is safe. Answering 200 on error,
     # as this route used to, dropped a paid upgrade with no retry.
     try:
-        await stripe_service.handle_event(event, db)
+        async with stripe_slot():
+            await stripe_service.handle_event(event, db)
     except WebhookUnmatched as e:
         # No row will ever appear for it, so a retry loop helps nobody and
         # risks Stripe disabling the endpoint: acknowledge and alert.

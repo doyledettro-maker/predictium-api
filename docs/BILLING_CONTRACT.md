@@ -1,6 +1,6 @@
 # Billing contract (paid launch)
 
-> **Being built again (Doyle, 2026-12-22).** The hold of 2026-11-14 is over. Nothing here merges or deploys without Doyle's word, everything runs in Stripe **TEST** mode until then, and no launch date is set.
+> **Being built again (Doyle, 2026-12-22).** The hold of 2026-11-14 is over. Nothing here merges or deploys without Doyle's word (merging `main` deploys), everything runs in Stripe **TEST** mode until then, and no launch date is set.
 
 Doyle's rulings:
 - One **Pro** plan covers every sport except tennis (2026-11-13). That includes **golf and soccer** (confirmed 2026-12-22).
@@ -53,8 +53,8 @@ All of these require the Cognito bearer token.
   - **Response:** `{ url, checkout_url }`, two keys carrying the same value.
   - **Refusals:**
     - 400: unknown plan.
-    - 409: a **live Stripe subscription** exists (active, trialing or past_due), per our row or per Stripe's own list for the customer. Change plans in the portal instead.
-    - 503: the plan's price isn't configured, **or** we cannot tell right now whether founder pricing applies. `detail` holds a sentence that can be shown as it is. No checkout was opened and nothing was charged, so the person can try again.
+    - 409: Stripe holds a **live subscription** for this user (active, trialing, past_due or unpaid). Send them to the portal. The answer comes from Stripe, not from our row, and the row has just been brought up to date, so **read `/billing/entitlements` again after a 409**: someone whose payment we had missed now has what they bought.
+    - 503: the plan's price isn't configured, **or** Stripe is not answering, another checkout of theirs is still being opened, or we cannot tell right now whether founder pricing applies. `detail` holds a sentence that can be shown as it is. Nothing was charged, so the person can try again.
     - 422: a request without `plan` (the old `{priceId, mode}` shape).
   - **What the session is built with:**
     - success URL `{FRONTEND_URL}/billing?success=true&session_id={CHECKOUT_SESSION_ID}`, cancel URL `{FRONTEND_URL}/billing?canceled=true`;
@@ -62,11 +62,14 @@ All of these require the Cognito bearer token.
     - for founders, `discounts: [{coupon: STRIPE_FOUNDER_COUPON_ID}]`;
     - for everyone else, `allow_promotion_codes`. The two never stack.
     - no free trial: a `trial_days` sent by a client is ignored;
-    - any older open Checkout Session for the same customer is expired first, so two tabs cannot both pay.
+  - **Two tabs cannot both pay.** One checkout runs at a time per user, across all servers (a Postgres advisory lock). In order, it:
+    1. closes every session the user could still pay;
+    2. brings the user's row in line with Stripe, and stops with a 409 if anything is live. A session paid at the last moment shows up here;
+    3. decides founder pricing, creates the Stripe customer if there is none (or it was deleted in Stripe), and opens the new session.
 - **`POST /billing/create-portal-session`**
   - **Request:** no body; any body is ignored. It returns to `{FRONTEND_URL}/billing`.
   - **Response:** `{ url, portal_url }`.
-  - **Refusals:** 400 when the user has no Stripe customer yet.
+  - **Refusals:** 400 when the user has no Stripe customer (never subscribed, or deleted in Stripe). 503 with a sentence when Stripe is not answering.
 - **`GET /billing/subscription`** returns:
   ```json
   {
@@ -104,7 +107,7 @@ All of these require the Cognito bearer token.
 - **`active`** with a `current_period_end` is active until that time plus `SUBSCRIPTION_GRACE_HOURS` (default 72), so a late renewal webhook doesn't lock out a payer.
 - **`active`** with no period end (the beta auto-grant) keeps its status.
 - **`past_due`** grants nothing by default, so a failing card loses access at once. This is a deliberate product setting, `PAST_DUE_GRANTS_ACCESS` (default false); turning it on keeps access while Stripe retries the card, up to the period end plus grace.
-- **`canceled` and `expired`** grant nothing.
+- **`canceled` and `expired`** grant nothing. Stripe's `unpaid` (every retry failed) is stored as `expired` with its plan name kept. It opens nothing, even with `PAST_DUE_GRANTS_ACCESS` on, until it is paid.
 
 This also changes the legacy `has_premium_access`. A coupon trial whose `trial_ends_at` has passed now reads as inactive, which is the bug fix. That path only affects the NBA game-detail serializer.
 
@@ -120,7 +123,15 @@ This also changes the legacy `has_premium_access`. A coupon trial whose `trial_e
 - The current period end is read from the subscription, or from its first item on API 2025-03-31 and later.
 - The user's row is locked before the subscription is read, so two events handled at the same moment cannot leave the older answer behind.
 
-**One row, many subscriptions.** A subscription that has ended, or never started, only changes the row that follows it. So a late `deleted` for an old sub_1 never locks out the sub_2 payer, and an abandoned or declined first payment changes nothing. If the row's own subscription ends while another is still billing, the row moves to that one. Two live subscriptions for one user log an `ALERT`.
+**One row, many subscriptions.** A user can end up with more than one (an old one that ended, or a duplicate). When an event is not simply "the subscription this row follows is fine", the handler looks at all of the customer's subscriptions:
+- One that is live and in good standing always wins, so neither a late `deleted` for an old one nor a duplicate whose card fails can lock out someone who pays.
+- Between two good ones, the one that opens more products wins, whichever event came last.
+- One that never started (an abandoned or declined first payment) changes nothing.
+- Two or more live ones log an `ALERT`. Cancel or refund the extra by hand.
+
+**Events that never arrive.** Checkout reads the truth from Stripe first. A lost `deleted` no longer refuses someone a checkout for good, and a lost `completed` is repaired when they press Subscribe again. Someone who has paid and does not press it stays without access until any later event for that subscription arrives, so watch for failed deliveries in the Stripe Dashboard.
+
+**A slow Stripe.** Each call gives up after 10 seconds and is tried once more. At most 5 requests per server hold a database connection while they wait for Stripe (`app/services/billing_lock.py`), so the rest of the site keeps its connections. The others wait up to 10 seconds, then answer 503 or, for a webhook, 500.
 
 **A deleted account** (`DELETE /me`) that starts billing again, for example a checkout finished after the deletion, is canceled in Stripe at once. If Stripe will not cancel it, the route answers 503 and Stripe sends the event again.
 
@@ -128,11 +139,20 @@ This also changes the legacy `has_premium_access`. A coupon trial whose `trial_e
 
 **A body over 256 KiB** is refused with a 413 before the signature is checked. Real events are a few KB.
 
-**When an event can't be applied,** the route answers **500** so Stripe retries for up to three days. That covers an unknown price or a Stripe error. It never answers 200 and drops the event, and an unknown price is never a silent downgrade to free.
+**When an event can't be applied,** the route answers **500** so Stripe sends it again. **In live mode it keeps trying for up to three days. In a sandbox it tries only three times over a few hours** ([Stripe](https://docs.stripe.com/billing/subscriptions/webhooks)), so in TEST a failure left overnight has to be resent by hand from the Dashboard. That covers an unknown price or a Stripe error. It never answers 200 and drops the event, and an unknown price is never a silent downgrade to free.
+
+## Replacing a price
+
+Stripe prices cannot be edited, so changing an amount means a new price id. People already subscribed stay on the old one, and their renewals carry the old id. When you replace a price:
+1. Put the new id in the plan's setting.
+2. Add the old one to `STRIPE_RETIRED_PRICE_IDS`, as `plan:price_id`, comma separated: `pro_monthly:price_123,pro_annual:price_456`.
+3. Archive the old price in Stripe, take it out of the portal, and run `app.launch_check`.
+
+A retired price still opens its plan and is never sold. **Forget step 2 and every existing subscriber on that plan loses access after their next renewal.** Never remove an id from the list while anyone still pays it. A mistyped entry stops startup.
 
 ## Coupons
 
-`/billing/redeem-coupon` counts uses in one conditional update, so parallel requests cannot pass `max_uses`. It answers 409 while a live Stripe subscription exists, so a coupon can never overwrite a paying row. A coupon's plan is usually `premium`, which unlocks no paid product after launch. Doyle should confirm that is intended, or say which product a coupon should grant.
+`/billing/redeem-coupon` counts uses in one conditional update, so parallel requests cannot pass `max_uses`. It answers 409 while a live Stripe subscription exists, so a coupon can never overwrite a paying row, not even one being activated at that moment (the row is locked). A coupon's plan is usually `premium`, which unlocks no paid product after launch. Doyle should confirm that is intended, or say which product a coupon should grant.
 
 ## Founders
 
@@ -169,6 +189,7 @@ A founder's account was created before the cutoff, and no paid subscription of t
 - It is worked out from Stripe's list of the customer's subscriptions, so late, repeated and out-of-order events give the same answer.
 - Checkout asks Stripe as well, so a missing `deleted` event cannot sell a second half-price subscription.
 - `unpaid` in Stripe does not end it, because that subscription can still be paid. So **Stripe must be set to cancel** after the last retry (see the settings below).
+- If a Stripe customer is deleted, their next checkout makes a new one, and the end of the old subscription still counts.
 - **Making an exception for someone:** clearing the column is not enough, because checkout reads Stripe's record again. Add FOUNDER50 to their new subscription by hand in the Stripe Dashboard.
 
 ## Launch gate
@@ -177,6 +198,8 @@ A founder's account was created before the cutoff, and no paid subscription of t
 - **`python -m app.launch_check`** prints PASS/FAIL lines, ids only, and exits non-zero on any failure. It checks:
   - every catalog price exists, is active and is in the key's mode;
   - FOUNDER50 is 50% off with duration forever, has no redemption limit, end date or product limit, and has **no active customer-facing promotion code**;
+  - every retired price is archived;
+  - the Cognito account lookup works, tried on one account it does not name. **Run it with the API's own AWS role** (inside the deployed container), or this line says nothing about production;
   - the two settings above.
 
   Run it at P12 and again at launch.
@@ -211,7 +234,7 @@ The Stripe account belongs to Predictium LLC (Doyle, 2026-11-13). Its live mode 
   - Tennis: $39.99/month and $349.99/year.
   - Bundle: $44.99/month and $399.99/year.
 - **Coupon `FOUNDER50`:** percent_off 50, duration `forever`.
-- **Webhook endpoint:** `https://<api>/webhooks/stripe`, subscribed to the six events listed under Webhooks.
+- **Webhook endpoint:** `https://<api>/webhooks/stripe`, subscribed to the six events listed under Webhooks, with the **snapshot** payload style (not thin): the handler reads the object inside the event.
 - **Customer Portal:**
   - cancellation on, **at the end of the billing period**; card updates on, invoices on;
   - plan switching between the six prices (Pro, Tennis and Bundle, monthly and annual);
@@ -227,15 +250,23 @@ The Stripe account belongs to Predictium LLC (Doyle, 2026-11-13). Its live mode 
 
 **Test and live data must not mix.** A TEST subscription that ends would mark that user as lapsed for good, and TEST customer ids do not work in live mode. Run the TEST-mode end-to-end check against a non-production database.
 
-**Database: run migration 012 before deploying this build.** `database/migrations/012_paid_plans_and_founder_facts.sql`:
+**Database: run migration 012 BEFORE MERGING.** Merging to `main` builds and pushes the `:latest` image, so there may be no gap between merging and deploying. `database/migrations/012_paid_plans_and_founder_facts.sql`:
 - lets `subscriptions.plan` and `coupons.plan` hold all six plan names. Migration 011 allowed only `pro_monthly`; a webhook writing any other would fail and the payer would stay locked out;
-- adds the two founder columns to `users`. **This build reads them on every signed-in request, so deploying it first breaks every signed-in request.** The build before it does not mind them.
+- adds the two founder columns to `users`. **This build reads them on every signed-in request, so without them every signed-in request fails.** The build before it does not mind them, so running 012 early is safe.
 
 It works on the website's original schema and on that schema after 011, keeps every value either one allowed, and is safe to run twice. Do not run 011 again after it. Look first, read-only, for a value neither allows; one would make the last step of the migration fail:
 ```sql
 SELECT plan, count(*) FROM subscriptions GROUP BY 1;
 SELECT plan, count(*) FROM coupons GROUP BY 1;
 ```
+
+**Order:**
+1. Doyle's word.
+2. Run 012 on production and check it with the queries at the end of the file.
+3. Merge. The image builds and is pushed as `:latest`.
+4. Deploy, then try sign-in, `/billing/subscription` and `/billing/entitlements`.
+
+**Rolling back:** redeploy the previous image. **Leave 012 in place and do not run 011:** the old build works with 012, and 011 would refuse the new plan names. **Once billing is live, fix forward instead.** The previous build cannot open a checkout, answers 200 to webhooks it failed to apply (so Stripe never sends them again), and reads an unknown price as `free`, which would lock out people who pay.
 
 ## Stripe Managed Payments (not chosen)
 

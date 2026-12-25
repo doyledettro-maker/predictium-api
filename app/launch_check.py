@@ -1,7 +1,8 @@
 """Paid-launch readiness, run by hand before Doyle's word (P12) and again at
 launch: `python -m app.launch_check`.
 
-It reads Stripe (in whatever mode the configured key is) and prints only ids,
+It reads Stripe (in whatever mode the configured key is) and one Cognito
+account's creation date, and prints only ids,
 counts and pass/fail lines, never a secret. Exit status is non-zero on any
 failure, so it can gate a deploy script.
 """
@@ -10,9 +11,24 @@ import sys
 
 import stripe
 
-from app.billing_catalog import FOUNDER_CUTOFF, PLANS, price_id_for
+from app.billing_catalog import FOUNDER_CUTOFF, PLANS, price_id_for, retired_prices
 from app.config import get_settings
+from app.services import cognito_accounts
 from app.services.stripe_fields import field
+
+
+def cognito_lookup_works() -> bool:
+    """The lookup founder pricing depends on, on one real account. Prints
+    nothing about it. Needs the API's own AWS role, so run it there."""
+    try:
+        page = cognito_accounts._lookup_client().list_users(
+            UserPoolId=get_settings().cognito_user_pool_id, AttributesToGet=["sub"], Limit=1
+        )
+        sub = cognito_accounts._sub_of((page.get("Users") or [{}])[0])
+        return bool(sub) and cognito_accounts.account_created_at(sub) is not None
+    except Exception as e:
+        print(f"     Cognito lookup failed: {type(e).__name__}")
+        return False
 
 
 def checks():
@@ -39,6 +55,13 @@ def checks():
         yield ok, f"{plan}: {pid} active={field(price, 'active')} livemode={field(price, 'livemode')} " \
                   f"amount={field(price, 'unit_amount')} (want {PLANS[plan].amount_cents}) " \
                   f"interval={field(recurring, 'interval')} (want {PLANS[plan].interval})"
+
+    for pid, plan in retired_prices(s.stripe_retired_price_ids).items():
+        price = stripe.Price.retrieve(pid)
+        ok = field(price, "livemode") == (mode == "live") and field(price, "active") is False
+        yield ok, f"{plan} (retired): {pid} active={field(price, 'active')} (want False) livemode={field(price, 'livemode')}"
+
+    yield cognito_lookup_works(), "Cognito: an account's creation time can be looked up by its sub"
 
     coupon_id = s.stripe_founder_coupon_id
     if not coupon_id:
