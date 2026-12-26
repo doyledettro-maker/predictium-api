@@ -24,7 +24,7 @@ import hashlib
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, NamedTuple, Optional, Set
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 import stripe
 from sqlalchemy import select, update
@@ -59,6 +59,17 @@ LIVE_STRIPE_STATUSES = ("trialing", "active", "past_due", "unpaid")
 # Of those, the ones in good standing.
 GOOD_STRIPE_STATUSES = ("trialing", "active")
 
+DISPUTE_EVENTS = (
+    "charge.dispute.created", "charge.dispute.updated", "charge.dispute.closed",
+    "charge.dispute.funds_withdrawn", "charge.dispute.funds_reinstated",
+)
+
+# Metadata on a disputed subscription: the disputes we have acted on, so a
+# plan that was set to end stays that way. A person writes "keep" in it to
+# let the plan renew after all.
+DISPUTE_MARK = "stopped_by_dispute"
+KEEP = "keep"
+
 # Stripe's client waits 80 seconds by default. Someone is waiting on ours.
 STRIPE_TIMEOUT_SECONDS = 10
 
@@ -75,6 +86,15 @@ class RefundState(NamedTuple):
     full: bool  # all of it, beyond doubt
     given_back: bool  # some of it
     plain: bool  # paid with money alone, so the refunds can be weighed
+    disputed: bool = False  # a lost dispute is part of it
+
+
+class DisputeNews(NamedTuple):
+    """What a dispute event is about, read from Stripe and not from the event."""
+
+    ids: List[str]  # every real dispute on the payment
+    opened: Optional[str]  # the one a `created` event just told us about
+    lost: Optional[str]  # the event's own one, once it is lost
 
 
 class CustomerState(NamedTuple):
@@ -128,6 +148,19 @@ def _paid_in_money(invoice: Any, parts: List[Any]) -> bool:
         and not _get(invoice, "ending_balance", 0)
         and sum(_get(p, "amount_paid", 0) for p in parts) == _get(invoice, "total", 0)
     )
+
+
+def _is_dispute(dispute: Any) -> bool:
+    """A real one: the bank has taken the money back. An inquiry (`warning_`)
+    only asks a question, and one that was `prevented` never became a dispute:
+    Stripe refunded it, which counts as a refund, or the bank dropped it."""
+    status = _get(dispute, "status", "")
+    return not status.startswith("warning_") and status != "prevented"
+
+
+def _will_not_renew(stripe_sub: Any) -> bool:
+    end, at = period_end(stripe_sub), _get(stripe_sub, "cancel_at")
+    return bool(_get(stripe_sub, "cancel_at_period_end", False) or (at and end and at <= end.timestamp()))
 
 
 def _is_live(stripe_sub: Any) -> bool:
@@ -291,6 +324,9 @@ class StripeService:
     def period_refund(self, sub: Any) -> RefundState:
         """What has been given back of the money paid for the current period.
 
+        A lost dispute counts like a refund of its amount. One that is open,
+        appealed or won does not.
+
         Several partial refunds are full once they add up to all of it. A
         refund for an earlier period does not count, and one that is pending,
         failed or canceled is not money given back.
@@ -319,11 +355,15 @@ class StripeService:
                 else:
                     plain = False
         back = {}
+        disputed = False
         for intent in paid:
             refunds = [
                 r for r in _get(stripe.Refund.list(payment_intent=intent, limit=100), "data", [])
                 if _get(r, "status") == "succeeded"
             ]
+            lost = [d for d in self.disputes_on(intent) if _get(d, "status") == "lost"]
+            disputed = disputed or bool(lost)
+            refunds += lost
             back[intent] = sum(_get(r, "amount", 0) for r in refunds)
             if {_get(r, "currency") for r in refunds} - {_get(sub, "currency", "usd")}:
                 plain = False
@@ -335,23 +375,25 @@ class StripeService:
                 # Part of this payment was for something else, and we cannot
                 # tell which part the refund was for.
                 plain = plain and (whole <= amount or back[intent] >= whole)
-        return RefundState(full=full and plain, given_back=given_back, plain=plain)
+        return RefundState(full=full and plain, given_back=given_back, plain=plain, disputed=disputed)
 
-    async def _end_if_refunded(self, sub: Any, told: bool = False) -> Any:
+    async def _end_if_refunded(self, sub: Any, told: Optional[bool] = False) -> Any:
         """Cancel a live subscription whose current period was fully refunded
-        (Doyle, 2026-12-25: a full refund ends access), so nobody is billed
-        again without having access. Returns it as it now stands.
+        (Doyle, 2026-12-25: a full refund ends access, and so does a lost
+        dispute), so nobody is billed again without having access. Returns it
+        as it now stands.
 
         Where credit makes it unclear, nothing changes and a person decides.
-        `told` is that a refund for this subscription was just reported.
+        `told` is that a refund for this subscription was just reported. None:
+        a dispute was, and the caller says what a person has to know.
         """
         if not _is_live(sub):
             return sub
         state = await asyncio.to_thread(self.period_refund, sub)
         if not state.full:
-            if not state.plain and (told or state.given_back):
+            if told is not None and not state.plain and (told or state.given_back):
                 logger.error(
-                    f"ALERT refund on {sub['id']}: its current period was not simply paid by card (account credit, "
+                    f"ALERT {'lost dispute' if state.disputed else 'refund'} on {sub['id']}: its current period was not simply paid by card (account credit, "
                     "a plan switch, a shared payment or another currency), so we cannot tell whether all of it was "
                     "given back. Nothing was changed. If it was, cancel the subscription in Stripe by hand."
                 )
@@ -366,6 +408,81 @@ class StripeService:
                 raise
         logger.info(f"Canceled {sid}: its current period was fully refunded")
         return ended
+
+    def disputes_on(self, payment_intent: str) -> List[Any]:
+        """The real disputes on one payment. There can be several."""
+        found = _get(stripe.Dispute.list(payment_intent=payment_intent, limit=100), "data", [])
+        return [d for d in found if _is_dispute(d)]
+
+    def disputed_payment(self, dispute: Any) -> Optional[str]:
+        intent = _get(dispute, "payment_intent")
+        if not intent and _get(dispute, "charge"):
+            intent = _get(stripe.Charge.retrieve(_get(dispute, "charge")), "payment_intent")
+        return intent
+
+    def disputed_subscriptions(self, customer_id: str) -> Dict[str, List[str]]:
+        """The real disputes on a customer's last 100 payments, by the
+        subscription they were for: what we would know had every event come."""
+        found: Dict[str, List[str]] = {}
+        for charge in _get(stripe.Charge.list(customer=customer_id, limit=100), "data", []):
+            intent = _get(charge, "payment_intent")
+            if not intent or not _get(charge, "disputed", False):
+                continue
+            ids = [d["id"] for d in self.disputes_on(intent)]
+            for invoice in self.subscriptions_paid_by(intent) if ids else []:
+                known = found.setdefault(_invoice_subscription(invoice), [])
+                known += [i for i in ids if i not in known]
+        return found
+
+    async def _stop_renewal(self, sub: Any, disputes: List[str]) -> Any:
+        """A disputed plan does not renew, and still ends when its paid period
+        does if we win (Doyle, 2026-12-25). Returns it as it now stands.
+
+        The disputes are noted on the subscription in Stripe. That makes this
+        safe to repeat, and lets any later event undo a "renew" pressed in the
+        portal without asking Stripe about disputes again.
+        """
+        noted = _get(_get(sub, "metadata", {}), DISPUTE_MARK, "").split()
+        if not _is_live(sub) or not (noted or disputes):
+            return sub
+        sid = sub["id"]
+        new = [d for d in disputes if d not in noted]
+        keep = KEEP in noted
+        change: Dict[str, Any] = {}
+        if new:
+            # Stripe keeps 500 characters. The latest matter, and "keep" must stay.
+            ids = [d for d in noted if d != KEEP] + new
+            change["metadata"] = {DISPUTE_MARK: " ".join([KEEP] * keep + ids[-10:])}
+        if not keep and not _will_not_renew(sub):
+            change["cancel_at_period_end"] = True
+        if change:
+            try:
+                sub = await asyncio.to_thread(stripe.Subscription.modify, sid, **change)
+            except stripe.InvalidRequestError:
+                # It ended in between.
+                sub = await asyncio.to_thread(self.retrieve_subscription, sid)
+                if _is_live(sub):
+                    raise
+                return sub
+        if new:
+            logger.error(
+                f"ALERT dispute {', '.join(new)} on {sid}: "
+                + ("somebody chose to keep this plan, so it still renews. " if keep
+                   else "it will not renew, and they keep access until it ends. ")
+                + "Answer it in Stripe before the deadline."
+            )
+        elif change:
+            logger.info(f"{sid} was set to renew again after a dispute; it still ends with its paid period")
+        if not keep and _get(sub, "status") == "past_due":
+            await asyncio.to_thread(self._stop_retries, sid)
+        return sub
+
+    def _stop_retries(self, subscription_id: str) -> None:
+        """Their renewal is unpaid: stop charging the card for it. It can
+        still be paid by hand in the portal."""
+        for invoice in _get(stripe.Invoice.list(subscription=subscription_id, status="open", limit=100), "data", []):
+            if _get(invoice, "auto_advance", False):
+                stripe.Invoice.modify(invoice["id"], auto_advance=False)
 
     def _parts_of(self, payment_intent: str) -> List[Any]:
         """What one payment was used for: usually one invoice, sometimes more."""
@@ -386,7 +503,38 @@ class StripeService:
         if not intent:
             return
         undone = _get(obj, "object") == "refund" and _get(obj, "status") in ("failed", "canceled")
-        for invoice in await asyncio.to_thread(self.subscriptions_paid_by, intent):
+        for subscription_id, row in await self._sync_payers(db, intent):
+            if undone:
+                logger.error(
+                    f"ALERT refund {_get(obj, 'id')} did not reach user {row.user_id} (status {_get(obj, 'status')}, "
+                    f"subscription {subscription_id}). If it had already ended their access, they now have neither "
+                    "the money nor the access. Put it right by hand."
+                )
+
+    async def _handle_dispute(self, db: AsyncSession, event_type: str, obj: Any) -> None:
+        """Any dispute event. What counts is what Stripe shows now: the event
+        may be old, repeated, or the first of them to arrive."""
+        intent = await asyncio.to_thread(self.disputed_payment, obj)
+        if not intent:
+            return
+        found = {d["id"]: d for d in await asyncio.to_thread(self.disputes_on, intent)}
+        if not found:
+            logger.info(f"{_get(obj, 'id')} is an inquiry or was prevented; nothing changes")
+            return
+        this = _get(obj, "id")
+        await self._sync_payers(db, intent, DisputeNews(
+            ids=list(found),
+            opened=this if this in found and event_type == "charge.dispute.created" else None,
+            lost=this if _get(found.get(this), "status") == "lost" else None,
+        ))
+
+    async def _sync_payers(
+        self, db: AsyncSession, payment_intent: str, dispute: Optional[DisputeNews] = None
+    ) -> List[Tuple[str, Subscription]]:
+        """Bring every subscription this payment went to up to date, ending
+        those whose money has all gone back."""
+        done = []
+        for invoice in await asyncio.to_thread(self.subscriptions_paid_by, payment_intent):
             subscription_id = _invoice_subscription(invoice)
             details = _get(_get(invoice, "parent", {}), "subscription_details", {})
             try:
@@ -394,17 +542,13 @@ class StripeService:
                     db, subscription_id,
                     customer_id=_get(invoice, "customer"),
                     user_id=_get(_get(details, "metadata", {}), "user_id"),
-                    refund=True,
+                    refund=True, dispute=dispute,
                 )
             except WebhookUnmatched:
-                logger.info(f"Refund for {subscription_id}, which is not one of our users' subscriptions")
+                logger.info(f"Refund or dispute for {subscription_id}, which is not one of our users' subscriptions")
                 continue
-            if undone:
-                logger.error(
-                    f"ALERT refund {_get(obj, 'id')} did not reach user {row.user_id} (status {_get(obj, 'status')}, "
-                    f"subscription {subscription_id}). If it had already ended their access, they now have neither "
-                    "the money nor the access. Put it right by hand."
-                )
+            done.append((subscription_id, row))
+        return done
 
     def lapsed_at(self, subs: List[Any], theirs: Set[str]) -> Optional[datetime]:
         """When one of the user's own paid subscriptions (`theirs`) first ended
@@ -536,6 +680,11 @@ class StripeService:
 
         # A full refund we never heard about ends here instead.
         subs = [await self._end_if_refunded(s) for s in subs]
+        # And a dispute we never heard about stops the next renewal.
+        disputed: Dict[str, List[str]] = {}
+        for cid in {_get(s, "customer") for s in subs if _is_live(s) and _get(s, "customer")}:
+            disputed.update(await asyncio.to_thread(self.disputed_subscriptions, cid))
+        subs = [await self._stop_renewal(s, disputed.get(s["id"], [])) for s in subs]
         await self.record_lapse(db, row, subs)
         try:
             self._settle(row, subs, await asyncio.to_thread(self.retrying_since, subs))
@@ -640,9 +789,11 @@ class StripeService:
         customer_id: Optional[str] = None,
         user_id: Optional[str] = None,
         refund: bool = False,
+        dispute: Optional[DisputeNews] = None,
     ) -> Subscription:
         """Write a Stripe subscription's current state onto the user's row.
-        With `refund`, first end it if its current period was fully refunded."""
+        With `refund`, first end it if its current period was fully refunded.
+        With `dispute`, one of its payments is or was disputed."""
         row = await self._row_for(db, subscription_id=subscription_id, customer_id=customer_id, user_id=user_id)
         if row is None:
             raise WebhookUnmatched(f"no subscription row for Stripe subscription {subscription_id}")
@@ -673,8 +824,21 @@ class StripeService:
             return row
 
         if refund:
-            stripe_sub = await self._end_if_refunded(stripe_sub, told=True)
-            stripe_status = _get(stripe_sub, "status", "")
+            stripe_sub = await self._end_if_refunded(stripe_sub, told=None if dispute else True)
+        if dispute and dispute.lost and _is_live(stripe_sub):
+            logger.error(
+                f"ALERT lost dispute {dispute.lost} on {subscription_id}: we cannot say that everything paid for the "
+                "current period went back (it was for less, for an earlier period, or account credit, a plan switch or "
+                "another currency was involved). Access goes on until the period ends, and the plan does not renew "
+                "unless somebody chose to keep it. If access should end now, cancel the subscription in Stripe by hand."
+            )
+        if dispute and dispute.opened and not _is_live(stripe_sub):
+            logger.error(
+                f"ALERT dispute {dispute.opened} on {subscription_id}, which has already ended. Nothing to stop here. "
+                "If it is still open, answer it in Stripe before the deadline."
+            )
+        stripe_sub = await self._stop_renewal(stripe_sub, dispute.ids if dispute else [])
+        stripe_status = _get(stripe_sub, "status", "")
         subs = [stripe_sub]
         plan = plan_for_price(subscription_price_id(stripe_sub), self.settings)
         settled = (
@@ -833,6 +997,9 @@ class StripeService:
                 return True
         elif event_type in ("charge.refunded", "refund.created", "refund.updated", "refund.failed"):
             await self._handle_refund(db, obj)
+            return True
+        elif event_type in DISPUTE_EVENTS:
+            await self._handle_dispute(db, event_type, obj)
             return True
         else:
             logger.debug(f"Unhandled webhook event type: {event_type}")

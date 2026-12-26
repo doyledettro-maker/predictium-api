@@ -13,6 +13,7 @@ Doyle's rulings:
 - **People keep access while Stripe retries a failed card** (2026-12-25).
 - **Sales tax goes on top of the listed price** (2026-12-25).
 - **A full refund ends access** (2026-12-25).
+- **Disputes** (2026-12-25): while one is open the customer keeps access, but the plan does not renew. Lost, it counts as a full refund. Won, the plan still ends when the paid period does.
 - **Stripe Managed Payments is the choice** (2026-12-25), if Stripe approves the business. It stays off until everything in its section below is done.
 
 The approved terms text, which the code must match:
@@ -125,11 +126,14 @@ All of these require the Cognito bearer token.
 
 ## Webhooks (`POST /webhooks/stripe`)
 
-**Events handled:**
+**Events handled (fifteen):**
 - `checkout.session.completed` (subscription mode)
 - `customer.subscription.created`, `.updated` and `.deleted`
 - `invoice.paid` and `invoice.payment_failed`
 - `charge.refunded`, `refund.created`, `refund.updated` and `refund.failed`
+- `charge.dispute.created`, `.updated`, `.closed`, `.funds_withdrawn` and `.funds_reinstated`
+
+Not subscribed, on purpose: `radar.early_fraud_warning.created` (see "Disputes").
 
 **How each event is applied:**
 - Every handler re-reads the subscription from Stripe and writes its current state, so replays and out-of-order events converge. That is the idempotency; no event table is needed.
@@ -175,7 +179,7 @@ All of these require the Cognito bearer token.
 
 **When an event can't be applied,** the route answers **500** so Stripe sends it again. **In live mode it keeps trying for up to three days. In a sandbox it tries only three times over a few hours** ([Stripe](https://docs.stripe.com/billing/subscriptions/webhooks)), so in TEST a failure left overnight has to be resent by hand from the Dashboard. That covers an unknown price or a Stripe error. It never answers 200 and drops the event, and an unknown price is never a silent downgrade to free.
 
-## Refunds and disputes
+## Refunds
 
 **A full refund ends access** (Doyle, 2026-12-25).
 - **Full** means everything paid for the current period came back, tax included, in one refund or several that add up.
@@ -189,7 +193,73 @@ All of these require the Cognito bearer token.
 - **A refund that bounces** after it ended access logs `ALERT refund ... did not reach user`. That person has neither the money nor the access. Refund them another way, or start a new subscription for them, with FOUNDER50 if they had founder pricing. A canceled subscription cannot be brought back.
 - **To give money back and let someone keep access,** refund part of it, not all.
 
-**Disputes are not handled yet.** Recommended, for Doyle: when a dispute opens, set the subscription to end at the period end and log an `ALERT`, because charging that card again invites another dispute, but leave access as it is while it is open. When it is lost, treat it as a full refund. When it is won, do nothing more. Until this is built, a disputed payment changes nothing here and the next renewal is still charged, so cancel by hand. With Managed Payments, Stripe answers the dispute for us, but the question of access stays ours.
+## Disputes
+
+Doyle's rule (2026-12-25), in order:
+1. **While a dispute is open, they keep access, but the plan does not renew.** The API sets the subscription to end with its paid period.
+2. **If we lose, it is a full refund.** Access ends by exactly the rules above.
+3. **If we win, the plan still ends when the paid period does.** Winning changes nothing.
+
+**How it works.** Any of the five dispute events makes the API read the disputes on that payment from Stripe and apply what it finds. It never goes by which event came, or by the status inside it, so repeated, late, missing and out-of-order events end in the same place. If every one is lost, the next checkout finds the dispute on the customer's payments. The API writes the dispute ids on the subscription in Stripe (metadata `stopped_by_dispute`), so it acts once and logs one `ALERT` for each. No database change is needed.
+
+**What counts:**
+
+| case | what happens |
+|---|---|
+| early fraud warning, or an inquiry (`warning_needs_response`, `warning_under_review`, `warning_closed`) | not a dispute: nothing changes. If the bank goes ahead, the status changes and the rule applies. |
+| `prevented` | not a dispute: it never became one. If Stripe settled it with a refund, that refund counts like any other. |
+| `needs_response`, `under_review`, `appeal_needs_response`, `appeal_under_review`, or a status we do not know | open |
+| `lost` | the only one that counts as lost, also when a dispute opens that way. It is final here: an ended subscription cannot be brought back, so a later appeal or late win changes nothing. |
+| `won` | the plan still ends with its period |
+| a dispute for part of a payment | open: no renewal. Lost: a partial refund, so access goes on to the end of the period. It ends at once only if refunds and lost disputes together give back everything paid for the period. |
+| two disputes at once | each is counted, on one payment or several. One lost and one open is a partial refund until the second is lost too. |
+| an older payment of the same subscription, before or after a plan change | no renewal, because it is the same customer and card. Lost: like a refund for an earlier period, access goes on to the end of the paid one. |
+| account credit or a plan change in the current period | lost: nothing is canceled automatically, as with refunds; a person decides |
+| a subscription that has already ended | nothing to stop. A newer subscription of the same person is left alone. |
+| a payment already refunded in full | the refund ended it already; the dispute adds nothing. A partial refund and a lost dispute add up. |
+| a customer who is past due | the plan does not renew, **and we stop charging the card for the unpaid renewal** (`auto_advance: false` on the open invoice). Access runs as for anyone past due, at most 21 days. They can still pay the invoice themselves in the portal; the plan then ends with that period. |
+| a duplicate subscription | only that one stops or ends |
+| the customer presses "renew" in the portal | the API sets the plan to end again |
+
+**Founder pricing** follows the rule it always had: it ends when a subscription that was really paid for is over. So it ends when a lost dispute cancels the subscription, and also after a won one, when the plan reaches its end. It stays while the dispute is open, and when the disputed one was a duplicate.
+
+**When a dispute opens (support).** `ALERT dispute ...` names the dispute and the subscription.
+1. Answer it in the Stripe Dashboard before its deadline. The API never does. You cannot refund that payment while the dispute is open.
+2. **To let the plan renew after all,** for example after a mistake at the bank: in the Dashboard, set the subscription's `stopped_by_dispute` metadata to `keep`, then press "Don't cancel". In that order, or the API ends it again. Do it while the subscription is still running. A later dispute on it only logs an `ALERT`.
+3. **`ALERT lost dispute ...`** means we lost, but it was not clear that everything paid for this period went back, so access goes on until the period ends. If it should end now, cancel the subscription by hand. A bank's amount can also be a little lower than the payment because of exchange rates, so expect this for buyers who pay in another currency.
+
+**If a renewal has just been charged when the dispute arrives,** that period is paid for, and the plan ends when it does.
+
+**Stripe has a setting for this too:** "Manage disputed payments" in the billing settings ([docs](https://docs.stripe.com/billing/subscriptions/cancel#configure-automatic-cancellation-after-a-dispute)). Choose **cancel at the end of the period**, as a second safety net, or leave it off. **Never "cancel immediately",** which would take access away while a dispute is open. With the setting on, Stripe may set a kept plan to end again. It covers the whole account, so ask Doyle before changing it in live mode.
+
+With Managed Payments, Stripe answers the dispute for us. Access stays ours, by the same rule.
+
+## ALERT lines (for the Slack alarm)
+
+**A log line that needs a person starts its message with `ALERT ` in capitals, at level ERROR.** Nothing else uses the word. A test keeps it so. The lines look like this:
+
+```
+2026-12-25 19:21:02,000 - app.services.stripe_service - ERROR - ALERT dispute dp_... on sub_...: it will not renew, ...
+```
+
+- **The alarm:** match lines that contain both `ERROR` and `ALERT`, for example the CloudWatch Logs filter pattern `"ERROR" "ALERT"`. Send the whole line to Slack: it says what happened, what was left unchanged and what to do.
+- **One line, one matter.** Each line names our user id or the Stripe ids. No email, name or key, so it can go to a channel.
+- **The same line can come more than once.** Stripe sends an event again, and people press Subscribe again. Alarm on the first and group the rest by the id.
+- **`ERROR` without `ALERT`** is a failure that retries itself, for example `Error processing webhook`. One is fine. Many in a row, or failed deliveries in the Stripe Dashboard, need a look.
+- **The kinds today:**
+
+| starts with | about |
+|---|---|
+| `ALERT dispute`, `ALERT lost dispute` | see "Disputes" |
+| `ALERT refund` | a refund we could not judge, or one that bounced |
+| `ALERT live subscription`, `ALERT <n> live Stripe subscriptions` | a duplicate, or one on the wrong customer or price |
+| `ALERT user` | the end of founder pricing needs a decision |
+| `ALERT Stripe has no`, `ALERT Stripe mode mix-up` | probably the wrong key or mode |
+| `ALERT founder checkout refused` | the founder coupon is not configured |
+| `ALERT unmatched Stripe webhook` | an event for nobody we know |
+| `ALERT account deletion` | see "Finishing a refused deletion" |
+
+The alarm itself is not part of this repo; it has to be set up where the logs are kept.
 
 ## Replacing a price
 
@@ -303,10 +373,11 @@ The Stripe account belongs to Predictium LLC (Doyle, 2026-11-13). Its live mode 
   - Bundle: $44.99/month and $399.99/year.
   - **`tax_behavior: exclusive` on every price, set when it is created.** Once it is set Stripe does not let it change, so a price made as `inclusive` has to be replaced.
 - **Coupon `FOUNDER50`:** percent_off 50, duration `forever`.
-- **Webhook endpoint:** `https://<api>/webhooks/stripe`, subscribed to the ten events listed under Webhooks, with the **snapshot** payload style (not thin): the handler reads the object inside the event.
+- **Webhook endpoint:** `https://<api>/webhooks/stripe`, subscribed to the fifteen events listed under Webhooks, with the **snapshot** payload style (not thin): the handler reads the object inside the event.
 - **Customer Portal:**
   - cancellation on, **at the end of the billing period**; card updates on, invoices on;
   - plan switching between the six prices (Pro, Tennis and Bundle, monthly and annual);
+  - **a plan change prorates and is invoiced immediately** (`proration_behavior: always_invoice`), so the difference is paid at the switch and never waits for the next renewal. A cancellation takes effect at the end of the period, with no credit;
   - pausing **off**, promotion codes on plan changes **off**, retention coupons **off** (each could stack on FOUNDER50 or leave a state the terms do not cover).
 - **Failed payments:** Smart Retries on, up to 8 tries within **2 weeks** (Stripe's default; `PAST_DUE_ACCESS_DAYS` is built around it). After the last retry, **cancel the subscription** (not "mark as unpaid", not "leave past due"). This is one Dashboard setting for the whole account, so check with Doyle before changing it in live mode.
 - **Payment methods:** leave delayed ones such as ACH bank debit off. Stripe can mark those subscriptions active before the money arrives.
@@ -322,14 +393,15 @@ The Stripe account belongs to Predictium LLC (Doyle, 2026-11-13). Its live mode 
 | resource | access | for |
 |---|---|---|
 | Customers | write | create, and check whether one was deleted |
-| Subscriptions | write | read, list, and cancel on account deletion |
-| Invoices (and invoice payments) | read | whether a subscription was ever paid, and for which period |
-| Charges and Refunds | read | whether that payment was refunded |
+| Subscriptions | write | read, list, stop the renewal, and cancel |
+| Invoices (and invoice payments) | **write** | whether a subscription was ever paid, and for which period; stop retries on a disputed customer's unpaid renewal |
+| Charges and Refunds | read | whether that payment was refunded or disputed |
+| **Disputes** | **read (new)** | what became of a dispute; read for every refund too |
 | Checkout Sessions | write | create, read, list and **expire** |
 | Customer portal | write | open the portal |
 | Prices, Coupons, Promotion Codes | read | `app.launch_check` |
 
-Without one of these, checkout or account deletion answers 503. Try the key in TEST mode with exactly these permissions first.
+Without one of these, checkout or account deletion answers 503, or refund and dispute events fail with a 500. Try the key in TEST mode with exactly these permissions first.
 
 **One deployment serves one webhook endpoint.** There is one `STRIPE_WEBHOOK_SECRET`, so events from a second endpoint, or from the other mode, fail the signature check with a 400. TEST and live each need their own deployment.
 
@@ -395,11 +467,12 @@ Managed Payments makes Stripe the merchant of record: it sells to the customer, 
 - Outside the United States you may be charged in your local currency at a rate shown at checkout.
 - You can cancel on our billing page or on link.com. Either way you keep access to the end of the period you paid for.
 - Refund requests may be made to Link, which can approve them under its own policy. If your current period is refunded in full, by us or by Link, your subscription and your access end right away, and founder pricing with them.
+- If you dispute a payment with your bank, your subscription will not renew, and it ends when the period you paid for does. If the dispute is decided in your favor, it is treated as a refund. Either way founder pricing ends with the subscription.
 - If a renewal payment fails, we keep your access while the payment is retried. If it still fails, your subscription ends, and founder pricing with it.
 - If you ask Link to delete your data, your subscription is canceled, and founder pricing ends.
 - The privacy policy must name Stripe and Link as receiving the buyer's name, email, billing address and purchase history.
 
-**6. Try in TEST before live:** FOUNDER50 on a Managed Payments checkout (first charge and a renewal), a checkout for an existing customer, switching monthly to yearly in the portal with the discount kept, canceling on link.com, a failed renewal, a refund, and `DELETE /me`.
+**6. Try in TEST before live:** FOUNDER50 on a Managed Payments checkout (first charge and a renewal), a checkout for an existing customer, switching monthly to yearly in the portal with the discount kept, canceling on link.com, a failed renewal, a refund, a dispute (won, lost, and one for a customer who is past due), and `DELETE /me`.
 
 What it means for each part of the design:
 

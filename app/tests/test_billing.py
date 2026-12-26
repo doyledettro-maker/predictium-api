@@ -215,11 +215,14 @@ class FakeStripe:
         self.subs, self.paid = {}, set()  # subscriptions by id; ids with a paid invoice
         self.sessions, self.keys, self.customers = {}, {}, 0
         self.invoices, self.refunds, self.canceled = {}, [], []
+        self.disputes, self.changed = [], []
         self.deleted = set()  # customers that read back as deleted
         self.unknown = set()  # ids this key has never heard of: wrong mode or account
         for target, name in (
             (stripe.Subscription, "list"), (stripe.Subscription, "retrieve"), (stripe.Invoice, "list"),
             (stripe.Subscription, "cancel"), (stripe.InvoicePayment, "list"), (stripe.Refund, "list"),
+            (stripe.Subscription, "modify"), (stripe.Invoice, "modify"), (stripe.Dispute, "list"),
+            (stripe.Charge, "list"), (stripe.Charge, "retrieve"),
             (stripe.Customer, "create"), (stripe.Customer, "retrieve"),
             (stripe.checkout.Session, "create"), (stripe.checkout.Session, "list"),
             (stripe.checkout.Session, "expire"), (stripe.checkout.Session, "retrieve"),
@@ -265,8 +268,9 @@ class FakeStripe:
         return _obj(self.subs[sid])
 
     @staticmethod
-    def _list(data):
-        return stripe.ListObject.construct_from({"object": "list", "data": data}, "sk_test_dummy")
+    def _list(data, limit=100):
+        return stripe.ListObject.construct_from(
+            {"object": "list", "data": data[:limit], "has_more": len(data) > limit}, "sk_test_dummy")
 
     def bill(self, sid, created, amount=1499, status="paid", total=None, balance=0, lines=None, intent=None):
         """An invoice of this subscription, and its card payment when paid:
@@ -278,7 +282,7 @@ class FakeStripe:
         self.invoices[f"in_{n}"] = {
             "id": f"in_{n}", "customer": sub.get("customer", "cus_1"), "status": status, "created": created,
             "total": total, "amount": amount, "starting_balance": balance, "ending_balance": 0,
-            "paid_with": intent if status == "paid" and amount else None,
+            "auto_advance": status == "open", "paid_with": intent if status == "paid" and amount else None,
             "lines": {"object": "list", "has_more": False, "data": [{"amount": a} for a in (lines or [total])]},
             "parent": {"subscription_details": {"subscription": sid, "metadata": sub.get("metadata", {})}}}
         return intent
@@ -295,8 +299,9 @@ class FakeStripe:
                 if i["parent"]["subscription_details"]["subscription"] == subscription]
         if subscription in self.paid and not any(i["status"] == "paid" for i in data):
             data.append({"id": "in_0", "total": 749, "status": "paid", "created": 1})  # paid once, long ago
-        return self._list([i for i in data if (status is None or i["status"] == status)
-                           and (created is None or i["created"] >= created["gte"])])
+        newest = sorted(data, key=lambda i: i["created"], reverse=True)
+        return self._list([i for i in newest if (status is None or i["status"] == status)
+                           and (created is None or i["created"] >= created["gte"])], limit)
 
     def invoicepayment_list(self, limit, invoice=None, payment=None, status=None, expand=()):
         found = [i for i in self.invoices.values() if i["paid_with"]
@@ -307,6 +312,42 @@ class FakeStripe:
 
     def refund_list(self, payment_intent, limit):
         return self._list([r for r in self.refunds if r["payment_intent"] == payment_intent])
+
+    def dispute(self, intent, amount=None, status="needs_response", **kw):
+        whole = sum(i["amount"] for i in self.invoices.values() if i["paid_with"] == intent)
+        d = {"id": f"dp_{len(self.disputes) + 1}", "object": "dispute", "charge": f"ch_{intent}",
+             "payment_intent": intent, "currency": "usd", "amount": whole if amount is None else amount,
+             "status": status, **kw}
+        self.disputes.append(d)
+        return d
+
+    def dispute_list(self, payment_intent, limit):
+        return self._list([d for d in self.disputes if d["charge"] == f"ch_{payment_intent}"])
+
+    def charge_list(self, customer, limit):
+        paid = {i["paid_with"] for i in self.invoices.values() if i["paid_with"] and i["customer"] == customer}
+        # Stripe sets `disputed` for an inquiry too, as far as its docs tell.
+        return self._list([self.charge_retrieve(f"ch_{intent}") for intent in sorted(paid)])
+
+    def charge_retrieve(self, cid):
+        return stripe.Charge.construct_from({
+            "id": cid, "payment_intent": cid[3:] if cid[3:] in {i["paid_with"] for i in self.invoices.values()} else None,
+            "disputed": any(d["charge"] == cid for d in self.disputes)}, "sk_test_dummy")
+
+    def subscription_modify(self, sid, cancel_at_period_end=None, metadata=None):
+        s = self.subs[sid]
+        if s["status"] == "canceled":
+            raise stripe.InvalidRequestError("A canceled subscription can only update its metadata", "id")
+        assert cancel_at_period_end in (None, True)
+        self.changed.append(sid)
+        self.subs[sid] = {**s, "metadata": {**(s.get("metadata") or {}), **(metadata or {})},
+                          "cancel_at_period_end": cancel_at_period_end or s.get("cancel_at_period_end", False)}
+        return _obj(self.subs[sid])
+
+    def invoice_modify(self, iid, auto_advance):
+        assert self.invoices[iid]["status"] == "open"
+        self.changed.append(iid)
+        self.invoices[iid]["auto_advance"] = auto_advance
 
     def subscription_cancel(self, sid, prorate, invoice_now):
         assert (prorate, invoice_now) == (False, False)

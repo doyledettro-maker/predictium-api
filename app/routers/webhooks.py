@@ -60,6 +60,8 @@ async def handle_stripe_webhook(
     - customer.subscription.created / updated / deleted: plan changes,
       renewals, cancellations
     - invoice.paid / invoice.payment_failed: renewal outcomes
+    - charge.refunded, refund.*: a full refund ends access
+    - charge.dispute.*: a disputed plan does not renew, a lost one is a refund
     
     No authentication required (uses Stripe signature verification).
     
