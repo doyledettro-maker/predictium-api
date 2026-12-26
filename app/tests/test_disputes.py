@@ -381,7 +381,7 @@ def test_an_invoice_money_has_come_for_is_never_voided(world, monkeypatch, caplo
         assert buy(world).status_code == 503
     assert [world.stripe.invoices[i]["status"] for i in ("in_2", "in_3")] == ["open", "open"]
     assert world.stripe.sessions == {} and world.stripe.canceled == [] and state(world)[:2] == ([], "past_due")
-    assert ("is partly paid" in caplog.text and "ALERT invoice in_3 on sub_1" in caplog.text) is alert
+    assert ("mark the invoice uncollectible" in caplog.text and "ALERT invoice in_3 on sub_1" in caplog.text) is alert
     assert alert or "ALERT" not in caplog.text
     if not alert:  # the payment then fails: they can buy again
         world.stripe.invoices["in_2"]["intent_status"] = "requires_payment_method"
@@ -403,6 +403,29 @@ def test_an_invoice_with_a_paid_part_is_not_voided(world, monkeypatch):  # noqa:
         {"id": "inpay", "status": "paid", "payment": {"type": "payment_record", "payment_record": "pr_1"}}]}, "x")
     monkeypatch.setattr(stripe.InvoicePayment, "list", staticmethod(lambda **kw: page))
     assert buy(world).status_code == 503 and world.stripe.invoices["in_2"]["status"] == "open"
+
+
+@pytest.mark.parametrize("payment", [
+    {"type": "payment_intent", "payment_intent": "pi_1"},  # only the id
+    {"type": "payment_intent", "payment_intent": {"id": "pi_1"}},
+    {"type": "payment_intent", "payment_intent": {"id": "pi_1", "status": "a_new_status"}},
+    {"type": "payment_intent", "payment_intent": {"id": "pi_1", "status": "requires_capture"}},
+    {"type": "charge", "charge": "ch_1"}])
+def test_a_payment_we_cannot_read_may_be_money_on_its_way(world, monkeypatch, payment):  # noqa: F811
+    stranded(world, monkeypatch)
+    world.stripe.changed.clear()
+    page = stripe.ListObject.construct_from(
+        {"object": "list", "data": [{"id": "inpay", "status": "open", "payment": payment}]}, "x")
+    monkeypatch.setattr(stripe.InvoicePayment, "list", staticmethod(lambda **kw: page))
+    assert buy(world).status_code == 503
+    assert world.stripe.changed == world.stripe.canceled == [] and world.stripe.sessions == {}
+
+
+@pytest.mark.parametrize("status", ["requires_payment_method", "requires_confirmation", "requires_action", "canceled"])
+def test_a_payment_that_moved_no_money_does_not_stop_them(world, monkeypatch, status):  # noqa: F811
+    stranded(world, monkeypatch)
+    world.stripe.invoices["in_2"]["intent_status"] = status
+    assert buy(world).status_code == 200 and world.stripe.invoices["in_2"]["status"] == "void"
 
 
 def test_drafts_are_never_voided_and_never_counted(world, monkeypatch):  # noqa: F811

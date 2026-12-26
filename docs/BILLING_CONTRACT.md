@@ -236,7 +236,7 @@ Doyle's rule (2026-12-25), in order:
 
 **Nobody is stranded.** With the retries stopped, Stripe would leave an unpaid annual renewal past due for up to a year, with no access and every checkout refused. So once the past-due allowance (21 days) is over, pressing Subscribe voids the unpaid invoices, ends the old plan and opens the new checkout.
 - **Never charged twice:** the void comes first, and a voided invoice cannot be paid. If they paid it a moment earlier, Stripe refuses the void, the plan is theirs, and checkout answers 409.
-- **Money on its way stops it.** If a payment for the old invoice is still processing, checkout answers 503, sells nothing and changes nothing; trying again later works. If the invoice is partly paid, it answers 503 too and logs `ALERT invoice ... is partly paid`, because a person has to settle that.
+- **Money on its way stops it.** If a payment for the old invoice is still processing, or its status cannot be read, checkout answers 503, sells nothing and changes nothing; trying again later works. If the invoice is partly paid, it answers 503 too and logs `ALERT invoice ... is partly paid`, because a person has to settle that: collect the rest, or refund it, cancel the subscription in Stripe and mark the invoice uncollectible.
 - The new plan is at full price: the paid one has ended, by the usual rule.
 - Within the allowance nothing is voided. Checkout answers 409 and the portal is where they pay.
 - **The billing page must offer Subscribe** when `status` is `past_due` and `products` is empty, not only the portal.

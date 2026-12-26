@@ -71,6 +71,9 @@ DISPUTE_EVENTS = (
 DISPUTE_MARK = "stopped_by_dispute"
 KEEP = "keep"
 
+# A payment in one of these has moved no money and cannot without its owner.
+NO_MONEY_YET = ("requires_payment_method", "requires_confirmation", "requires_action", "canceled")
+
 # Stripe's client waits 80 seconds by default. Someone is waiting on ours.
 STRIPE_TIMEOUT_SECONDS = 10
 
@@ -528,15 +531,16 @@ class StripeService:
             # This does not pass by itself, so somebody has to look.
             logger.error(
                 f"ALERT invoice {iid} on {subscription_id} is partly paid, so it was not voided and its owner cannot "
-                "buy again. Collect the rest or refund it, then void it and cancel the subscription in Stripe by hand."
+                "buy again. Collect the rest, or refund it, cancel the subscription in Stripe and mark the invoice uncollectible."
             )
             raise BillingBusy(f"invoice {iid} is partly paid")
         parts = stripe.InvoicePayment.list(invoice=iid, expand=["data.payment.payment_intent"], limit=100)
         for part in _get(parts, "data", []):
             intent = _get(_get(part, "payment", {}), "payment_intent", {})
-            # "succeeded" too: the money is here and the invoice does not say so yet.
-            if _get(part, "status") == "paid" or _get(intent, "status") in ("processing", "succeeded"):
-                raise BillingBusy(f"a payment for invoice {iid} is on its way")
+            # Anything else may be money on its way: processing, succeeded but
+            # not yet on the invoice, a status we do not know or cannot read.
+            if _get(part, "status") == "paid" or _get(intent, "status") not in NO_MONEY_YET:
+                raise BillingBusy(f"a payment for invoice {iid} is, or may be, on its way")
 
     def _only_voided(self, sub: Any) -> bool:
         """The current period was billed, never paid, and no longer can be."""
