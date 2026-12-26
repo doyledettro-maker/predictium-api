@@ -236,6 +236,7 @@ Doyle's rule (2026-12-25), in order:
 
 **Nobody is stranded.** With the retries stopped, Stripe would leave an unpaid annual renewal past due for up to a year, with no access and every checkout refused. So once the past-due allowance (21 days) is over, pressing Subscribe voids the unpaid invoices, ends the old plan and opens the new checkout.
 - **Never charged twice:** the void comes first, and a voided invoice cannot be paid. If they paid it a moment earlier, Stripe refuses the void, the plan is theirs, and checkout answers 409.
+- **Money on its way stops it.** If a payment for the old invoice is still processing, checkout answers 503, sells nothing and changes nothing; trying again later works. If the invoice is partly paid, it answers 503 too and logs `ALERT invoice ... is partly paid`, because a person has to settle that.
 - The new plan is at full price: the paid one has ended, by the usual rule.
 - Within the allowance nothing is voided. Checkout answers 409 and the portal is where they pay.
 - **The billing page must offer Subscribe** when `status` is `past_due` and `products` is empty, not only the portal.
@@ -251,7 +252,8 @@ With Managed Payments, Stripe answers the dispute for us. Access stays ours, by 
 - one won, one lost, one inquiry, and "renew" pressed in the portal while one is open;
 - a customer who is past due: `auto_advance: false` really stops the retries, and the invoice can still be paid in the portal;
 - **an annual renewal unpaid for more than 21 days, with a dispute:** Subscribe voids the old invoice, ends the old subscription and opens a checkout, and the person is charged once;
-- the same while a payment of that old invoice is still processing: Stripe must refuse the void, and checkout must sell nothing.
+- **confirm: an invoice from an ordinary failed renewal CAN be voided** (its payment shows `requires_payment_method`), after which the subscription can be canceled;
+- **confirm: an invoice whose payment is still processing CANNOT be voided.** Our checkout must see `processing` on that payment first and answer 503. Then try the void by hand in the Dashboard: Stripe should refuse it as well.
 
 ## ALERT lines (for the Slack alarm)
 
@@ -270,6 +272,7 @@ With Managed Payments, Stripe answers the dispute for us. Access stays ours, by 
 | starts with | about |
 |---|---|
 | `ALERT dispute`, `ALERT lost dispute` | see "Disputes" |
+| `ALERT invoice` | a partly paid invoice keeps someone from buying again; see "Nobody is stranded" |
 | `ALERT refund` | a refund we could not judge, or one that bounced |
 | `ALERT live subscription`, `ALERT <n> live Stripe subscriptions` | a duplicate, or one on the wrong customer or price |
 | `ALERT user` | the end of founder pricing needs a decision |
@@ -413,8 +416,9 @@ The Stripe account belongs to Predictium LLC (Doyle, 2026-11-13). Its live mode 
 |---|---|---|
 | Customers | write | create, and check whether one was deleted |
 | Subscriptions | write | read, list, stop the renewal, and cancel |
-| Invoices (and invoice payments) | **write** | whether a subscription was ever paid, and for which period; stop retries on a disputed customer's unpaid renewal |
+| Invoices (and invoice payments) | **write** | whether a subscription was ever paid, and for which period; stop retries on a disputed customer's unpaid renewal, and void it when they buy again |
 | Charges and Refunds | read | whether that payment was refunded or disputed |
+| **Payment Intents** | **read (new)** | whether a payment for an unpaid invoice is still processing, before voiding it |
 | **Disputes** | **read (new)** | what became of a dispute; read for every refund too |
 | Checkout Sessions | write | create, read, list and **expire** |
 | Customer portal | write | open the portal |
@@ -447,7 +451,7 @@ Both should be 0 in production if the TEST run used its own database. If not, st
 1. Doyle's word.
 2. Run 012 on production and check it with the queries at the end of the file.
 3. Merge. The image builds and is pushed as `:latest`.
-4. **Add Disputes read and Invoices write to the Stripe key** (a restricted key; a normal secret key has them). Before the deploy, because the new build reads disputes for every refund and some checkouts.
+4. **Add Disputes read, Payment Intents read and Invoices write to the Stripe key** (a restricted key; a normal secret key has them). Before the deploy, because the new build reads disputes for every refund and some checkouts.
 5. Deploy, then try sign-in, `/billing/subscription` and `/billing/entitlements`.
 6. **Only then add the five `charge.dispute` events** to the webhook endpoint, ten to fifteen. The build before this one acknowledges them and does nothing, so they would be lost.
 7. Also try `DELETE /me` on a throwaway account made for this, because this build changes that path even while nothing is on sale. Expect a 202, the account gone, and the same token refused with a 401 afterwards.

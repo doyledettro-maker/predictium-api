@@ -282,7 +282,7 @@ class FakeStripe:
         sub = self.subs.get(sid, {})
         self.invoices[f"in_{n}"] = {
             "id": f"in_{n}", "customer": sub.get("customer", "cus_1"), "status": status, "created": created,
-            "total": total, "amount": amount, "starting_balance": balance, "ending_balance": 0,
+            "total": total, "amount": amount, "amount_paid": amount if status == "paid" else 0, "starting_balance": balance, "ending_balance": 0,
             "auto_advance": status in ("open", "draft"), "paid_with": intent if status == "paid" and amount else None,
             "lines": {"object": "list", "has_more": False, "data": [{"amount": a} for a in (lines or [total])]},
             "parent": {"subscription_details": {"subscription": sid, "metadata": sub.get("metadata", {})}}}
@@ -305,6 +305,11 @@ class FakeStripe:
                            and (created is None or i["created"] >= created["gte"])], limit)
 
     def invoicepayment_list(self, limit, invoice=None, payment=None, status=None, expand=()):
+        if "data.payment.payment_intent" in expand:  # an unpaid invoice and the payment it waits for
+            i = self.invoices[invoice]
+            return self._list([{"id": "inpay", "status": "open", "amount_paid": None, "payment": {
+                "type": "payment_intent", "payment_intent": {
+                    "id": "pi_open", "status": i.get("intent_status", "requires_payment_method")}}}])
         found = [i for i in self.invoices.values() if i["paid_with"]
                  and (i["id"] == invoice if invoice else i["paid_with"] == payment["payment_intent"])]
         return self._list([{"id": "inpay", "status": "paid", "amount_paid": i["amount"], "currency": "usd",

@@ -368,6 +368,65 @@ def test_an_invoice_stripe_will_not_void(world, monkeypatch, paid_now):  # noqa:
     assert state(world)[:2] == ((["pro"], "active") if paid_now else ([], "past_due"))
 
 
+@pytest.mark.parametrize("seen,alert", [
+    ({"amount_paid": 500}, True), ({"intent_status": "processing"}, False), ({"intent_status": "succeeded"}, False)])
+def test_an_invoice_money_has_come_for_is_never_voided(world, monkeypatch, caplog, seen, alert):  # noqa: F811
+    stranded(world, monkeypatch)
+    # A second one, newer and untouched: neither may go while the other cannot.
+    world.stripe.bill("sub_1", int(time.time()) - 24 * DAY, status="open")
+    world.stripe.invoices["in_3" if alert else "in_2"].update(seen)
+    world.stripe.changed.clear()
+    caplog.clear()
+    for _ in range(2):
+        assert buy(world).status_code == 503
+    assert [world.stripe.invoices[i]["status"] for i in ("in_2", "in_3")] == ["open", "open"]
+    assert world.stripe.sessions == {} and world.stripe.canceled == [] and state(world)[:2] == ([], "past_due")
+    assert ("is partly paid" in caplog.text and "ALERT invoice in_3 on sub_1" in caplog.text) is alert
+    assert alert or "ALERT" not in caplog.text
+    if not alert:  # the payment then fails: they can buy again
+        world.stripe.invoices["in_2"]["intent_status"] = "requires_payment_method"
+        assert buy(world).status_code == 200 and world.stripe.canceled == ["sub_1"]
+
+
+def test_a_payment_that_was_processing_and_goes_through_is_theirs(world, monkeypatch):  # noqa: F811
+    stranded(world, monkeypatch)
+    world.stripe.invoices["in_2"]["intent_status"] = "processing"
+    assert buy(world).status_code == 503
+    world.stripe.invoices["in_2"].update(status="paid", amount_paid=1499, paid_with="pi_late")
+    world.stripe_subs["sub_1"]["status"] = "active"
+    assert buy(world).status_code == 409 and state(world)[:2] == (["pro"], "active")
+
+
+def test_an_invoice_with_a_paid_part_is_not_voided(world, monkeypatch):  # noqa: F811
+    stranded(world, monkeypatch)
+    page = stripe.ListObject.construct_from({"object": "list", "data": [
+        {"id": "inpay", "status": "paid", "payment": {"type": "payment_record", "payment_record": "pr_1"}}]}, "x")
+    monkeypatch.setattr(stripe.InvoicePayment, "list", staticmethod(lambda **kw: page))
+    assert buy(world).status_code == 503 and world.stripe.invoices["in_2"]["status"] == "open"
+
+
+def test_drafts_are_never_voided_and_never_counted(world, monkeypatch):  # noqa: F811
+    stranded(world, monkeypatch)
+    now = int(time.time())
+    world.stripe.bill("sub_1", now - DAY, status="draft")
+    asked, real = [], stripe.Invoice.void_invoice
+    monkeypatch.setattr(stripe.Invoice, "void_invoice", staticmethod(lambda iid: asked.append(iid) or real(iid)))
+    # Beside a voided one a draft does not keep the old plan alive.
+    assert buy(world).status_code == 200 and world.stripe.canceled == ["sub_1"]
+    assert [i["status"] for i in world.stripe.invoices.values()] == ["paid", "void", "draft"]
+    assert asked == ["in_2"]  # Stripe is not even asked about the draft
+
+
+def test_a_draft_alone_ends_nothing(world, monkeypatch):  # noqa: F811
+    # The hour after a renewal: only the draft is there for the new period.
+    dispute, now = world.stripe.dispute(start(world, days_ago=30)), int(time.time())
+    world.stripe_subs["sub_1"]["items"]["data"][0].update(current_period_start=now - 600, current_period_end=now + 30 * DAY)
+    world.stripe.bill("sub_1", now - 600, status="draft")
+    send(world, monkeypatch, dispute)
+    assert buy(world).status_code == 409
+    assert state(world) == OPEN and world.stripe.canceled == [] and world.stripe.invoices["in_2"]["status"] == "draft"
+
+
 @pytest.mark.parametrize("by", ["an event", "a checkout"])
 def test_a_run_cut_short_between_void_and_cancel_is_finished(world, monkeypatch, by):  # noqa: F811
     stranded(world, monkeypatch)

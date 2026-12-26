@@ -35,6 +35,7 @@ from app.config import get_settings
 from app.models.subscription import Subscription
 from app.models.user import User
 from app.services import account_deletion
+from app.services.billing_lock import BillingBusy
 from app.services.stripe_fields import field, period_end
 from app.services.stripe_sessions import expire_open_checkouts, is_missing
 
@@ -491,7 +492,8 @@ class StripeService:
         over, the unpaid invoices are voided. That comes FIRST. A voided
         invoice can no longer be paid, so nobody pays for the old plan and
         the new one. If they paid it a moment ago Stripe refuses, and the
-        plan is theirs. Voiding can make the subscription read active, so a
+        plan is theirs. If money is on its way, or part of it has arrived,
+        BillingBusy stops the checkout with nothing changed. Voiding can make the subscription read active, so a
         run cut short here is finished by the next event or checkout.
         """
         noted = _get(_get(sub, "metadata", {}), DISPUTE_MARK, "").split()
@@ -514,9 +516,27 @@ class StripeService:
     def _void_unpaid(self, subscription_id: str) -> None:
         # Oldest first: the current one decides, so it is the last to go.
         newest_first = _get(stripe.Invoice.list(subscription=subscription_id, limit=100), "data", [])
-        for invoice in reversed(newest_first):
-            if _get(invoice, "status") in ("open", "uncollectible"):
-                stripe.Invoice.void_invoice(invoice["id"])
+        unpaid = [i for i in reversed(newest_first) if _get(i, "status") in ("open", "uncollectible")]
+        for invoice in unpaid:  # all of them, before the first is voided
+            self._refuse_if_money_came(subscription_id, invoice)
+        for invoice in unpaid:
+            stripe.Invoice.void_invoice(invoice["id"])
+
+    def _refuse_if_money_came(self, subscription_id: str, invoice: Any) -> None:
+        iid = invoice["id"]
+        if _get(invoice, "amount_paid", 0) > 0:
+            # This does not pass by itself, so somebody has to look.
+            logger.error(
+                f"ALERT invoice {iid} on {subscription_id} is partly paid, so it was not voided and its owner cannot "
+                "buy again. Collect the rest or refund it, then void it and cancel the subscription in Stripe by hand."
+            )
+            raise BillingBusy(f"invoice {iid} is partly paid")
+        parts = stripe.InvoicePayment.list(invoice=iid, expand=["data.payment.payment_intent"], limit=100)
+        for part in _get(parts, "data", []):
+            intent = _get(_get(part, "payment", {}), "payment_intent", {})
+            # "succeeded" too: the money is here and the invoice does not say so yet.
+            if _get(part, "status") == "paid" or _get(intent, "status") in ("processing", "succeeded"):
+                raise BillingBusy(f"a payment for invoice {iid} is on its way")
 
     def _only_voided(self, sub: Any) -> bool:
         """The current period was billed, never paid, and no longer can be."""
