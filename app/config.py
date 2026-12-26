@@ -7,6 +7,7 @@ from functools import lru_cache
 from typing import List
 from urllib.parse import quote, urlsplit, urlunsplit
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -44,6 +45,75 @@ class Settings(BaseSettings):
     stripe_monthly_price_id: str = ""
     stripe_season_price_id: str = ""
     stripe_data_api_price_id: str = ""
+    # Paid launch catalog (2026-11-13, Doyle: Pro for every sport except
+    # tennis, a standalone Tennis tier, and a Pro + Tennis bundle; monthly and
+    # annual; no day or season pass). TEST-mode price ids until launch.
+    stripe_pro_monthly_price_id: str = ""
+    stripe_pro_annual_price_id: str = ""
+    stripe_tennis_monthly_price_id: str = ""
+    stripe_tennis_annual_price_id: str = ""
+    stripe_bundle_monthly_price_id: str = ""
+    stripe_bundle_annual_price_id: str = ""
+    # Prices no longer sold that existing subscribers still pay, as
+    # "plan:price_id" separated by commas. Move an id here when you replace
+    # it above, or its subscribers lose access at their next renewal.
+    stripe_retired_price_ids: str = ""
+    # FOUNDER50: percent_off 50, duration forever. Applied server-side to a
+    # founder's checkout. Empty refuses a founder's checkout (503) rather than
+    # charging them full price. Who is a founder is not a setting: see
+    # app.billing_catalog.FOUNDER_CUTOFF.
+    stripe_founder_coupon_id: str = ""
+    # Stripe Managed Payments (Stripe as merchant of record) on new Checkout
+    # Sessions. Chosen, waiting for Stripe's approval: off means the session is built exactly as if this
+    # did not exist. Read docs/BILLING_CONTRACT.md before turning it on.
+    stripe_managed_payments: bool = False
+    # Where Stripe sends the buyer back. Checkout and portal URLs are built
+    # here from this, never taken from the client.
+    frontend_url: str = "https://www.predictium.ai"
+    # BETA: every new user is created with plan "premium". Set False at paid
+    # launch so new users start on "free".
+    beta_auto_premium: bool = True
+    # A paid subscription stays active this long past current_period_end, so
+    # a late renewal webhook does not lock a paying user out.
+    subscription_grace_hours: int = 72
+    # A renewal failed and Stripe is retrying the card: they keep access
+    # (Doyle, 2026-12-25) until Stripe cancels it or marks it unpaid.
+    past_due_grants_access: bool = True
+    # ...and never longer than this after the unpaid invoice, in case the
+    # event that ends it is lost. It must outlast the retry window set in the
+    # Stripe Dashboard: 14 days, plus 3 for Stripe to redeliver, plus slack.
+    past_due_access_days: int = 21
+    # True from paid launch. Startup then refuses a configuration that would
+    # be wrong for paying users: no founder coupon (founders cannot check out)
+    # or the beta auto-grant once Pro is on sale.
+    paid_launch: bool = False
+
+    @model_validator(mode="after")
+    def _retired_prices_are_readable(self) -> "Settings":
+        from app.billing_catalog import PLANS, retired_prices  # it imports Settings
+
+        retired = retired_prices(self.stripe_retired_price_ids)
+        for plan in PLANS.values():
+            on_sale = getattr(self, plan.price_setting)
+            if retired.get(on_sale, plan.id) != plan.id:
+                raise ValueError(f"{on_sale} is on sale as {plan.id} and retired as {retired[on_sale]}")
+        return self
+
+    @model_validator(mode="after")
+    def _paid_launch_is_closed(self) -> "Settings":
+        if self.paid_launch:
+            missing = [
+                name
+                for name, ok in (
+                    ("STRIPE_FOUNDER_COUPON_ID", bool(self.stripe_founder_coupon_id)),
+                    ("BETA_AUTO_PREMIUM=false", not self.beta_auto_premium or not self.pro_on_sale),
+                    ("a live Stripe key when APP_ENV=production", self.stripe_live_key or not self.is_production),
+                )
+                if not ok
+            ]
+            if missing:
+                raise ValueError(f"PAID_LAUNCH requires: {', '.join(missing)}")
+        return self
 
     # RevenueCat (mobile in-app purchases). DELETE /me uses the secret key to
     # delete the subscriber keyed on the Cognito sub. Empty skips that step.
@@ -130,6 +200,19 @@ class Settings(BaseSettings):
             f"{why} (APP_ENV={self.app_env}); CORS allows only {self.cors_origins}, so browser "
             "calls from the site will fail. Set ALLOWED_ORIGINS=https://www.predictium.ai,https://predictium.ai."
         )
+
+    @property
+    def pro_on_sale(self) -> bool:
+        """Whether any plan that opens Pro has a price. Tennis opens first."""
+        return bool(
+            self.stripe_pro_monthly_price_id or self.stripe_pro_annual_price_id
+            or self.stripe_bundle_monthly_price_id or self.stripe_bundle_annual_price_id
+        )
+
+    @property
+    def stripe_live_key(self) -> bool:
+        """Whether the Stripe key works on real money (sk_live_ or rk_live_)."""
+        return "_live_" in self.stripe_secret_key[:8]
 
     @property
     def is_production(self) -> bool:

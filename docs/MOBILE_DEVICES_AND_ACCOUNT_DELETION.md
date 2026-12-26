@@ -28,9 +28,13 @@ A daily task in the API process deletes devices not seen for 30 days.
 Each step can be repeated safely. If a step fails, the run stops there and
 returns 503 with that step's name, and nothing a retry needs has been lost.
 
-1. `billing`: every billable Stripe subscription on the customer is set to
-   `cancel_at_period_end`. This step comes first because the Stripe ids live
-   on the subscription row.
+1. `billing`: any open Checkout Session is closed, then every billable
+   Stripe subscription on the customer is set to `cancel_at_period_end`.
+   This step comes first because the Stripe ids live on the subscription
+   row. Steps 1 to 3 hold the per-user checkout lock. If Stripe does not
+   know the customer while our row shows a subscription that may still
+   bill, the step fails with its own `detail` sentence and nothing is
+   deleted (docs/BILLING_CONTRACT.md).
 2. `store_entitlements`: RevenueCat `DELETE /v1/subscribers/{sub}`. A 404
    counts as done. If `REVENUECAT_SECRET_KEY` is unset, the step is skipped
    with a warning.
@@ -188,3 +192,6 @@ user is used.
    `DELETE /me`, website sign-in.
 4. On any failure, roll back to a69143f. 011 can stay, because a69143f
    writes the same plan values.
+
+The paid-plans build needs 012 as well, before it is merged. Never rerun
+011 after 012 (docs/BILLING_CONTRACT.md).

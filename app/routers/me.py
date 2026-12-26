@@ -42,7 +42,7 @@ async def delete_me(
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={
-                "detail": "Account deletion did not finish. It is safe to try again.",
+                "detail": e.detail,
                 "step": e.step,
             },
             headers={"Retry-After": "30"},

@@ -10,9 +10,10 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.db.database import get_db
 from app.models.account_deletion import AccountDeletion, hash_sub
-from app.models.plans import BETA_DEFAULT
+from app.models.plans import BETA_DEFAULT, FREE
 from app.models.subscription import Subscription
 from app.models.user import User
 from app.services.cognito import cognito_service, user_info_from_claims
@@ -136,12 +137,13 @@ async def get_current_user_with_db(
             db.add(user)
             await db.flush()  # Generate user.id before creating subscription
 
-            # Create default subscription
-            # BETA: Auto-grant premium access to all new users
-            # TODO: Change back to plan="free" after beta ends
+            # Create default subscription. BETA (until paid launch): every new
+            # user gets the "premium" auto-grant, which unlocks no paid
+            # product (app.billing_catalog). BETA_AUTO_PREMIUM=false at launch
+            # starts new users on "free".
             subscription = Subscription(
                 user_id=user.id,
-                plan=BETA_DEFAULT,
+                plan=BETA_DEFAULT if get_settings().beta_auto_premium else FREE,
                 status="active",
             )
             db.add(subscription)

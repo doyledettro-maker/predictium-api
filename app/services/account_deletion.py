@@ -4,8 +4,9 @@ Contract: predictium-app docs/API_PROPOSAL.md section 5. The steps run in an
 order chosen so that any failure stops the run with nothing lost that a
 retry would need, and every step is safe to repeat:
 
-1. billing: cancel the Stripe subscriptions at period end. This runs first
-   because it needs the Stripe ids held on the subscription row.
+1. billing: close any open Checkout Session, then cancel the Stripe
+   subscriptions at period end. This runs first because it needs the Stripe
+   ids held on the subscription row.
 2. store_entitlements: delete the RevenueCat subscriber keyed on the sub.
 3. data: in one transaction, delete the push devices, analytics rows keyed
    by the sub, coupon redemptions, the subscription and user rows, and write
@@ -13,11 +14,15 @@ retry would need, and every step is safe to repeat:
 4. identity: Cognito AdminDeleteUser. This runs last, so until every other
    step has worked the person can still sign in and try again.
 
+Steps 1 to 3 hold the user's checkout lock, so a checkout in another tab is
+either finished (and closed here) or finds the account gone.
+
 A step that fails raises DeletionStepFailed and the later steps do not run.
 """
 
 import asyncio
 import logging
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
@@ -33,10 +38,13 @@ from app.config import get_settings
 from app.models.account_deletion import AccountDeletion, hash_sub
 from app.models.coupon import Coupon, CouponRedemption
 from app.models.page_view import PageView
+from app.models.plans import BETA_DEFAULT, FREE
 from app.models.push_device import PushDevice
 from app.models.subscription import Subscription
 from app.models.user import User
+from app.services.billing_lock import BillingBusy, checkout_lock
 from app.services.stripe_fields import field
+from app.services.stripe_sessions import expire_open_checkouts, is_missing
 
 logger = logging.getLogger(__name__)
 
@@ -53,35 +61,81 @@ class LateCancelFailed(Exception):
 
 
 class DeletionStepFailed(Exception):
-    def __init__(self, step: str):
+    def __init__(self, step: str, detail: str = "Account deletion did not finish. It is safe to try again."):
         super().__init__(step)
         self.step = step
+        self.detail = detail  # shown to the person
 
 
-def _cancel_stripe_sync(customer_id: Optional[str], subscription_id: Optional[str]) -> int:
-    """Sets cancel_at_period_end on every billable subscription. Returns how many changed."""
+STILL_BILLED = (
+    "We couldn't confirm that your subscription will stop, so nothing was deleted. "
+    "Please try again later, or contact us and we'll sort it out."
+)
+
+
+class _NotInStripe(Exception):
+    """Stripe does not know an id we hold, and does not say it was deleted."""
+
+
+def _cancel_stripe_sync(customer_id: Optional[str], subscription_id: Optional[str], paying: bool) -> int:
+    """Closes open checkouts, then sets cancel_at_period_end on every billable
+    subscription. Returns how many changed.
+
+    An id Stripe does not know may only mean our key is for the wrong mode or
+    account. With `paying` that raises _NotInStripe, because the subscription
+    could go on charging someone whose account is gone. Without it nobody is
+    kept from deleting their account over an id that means nothing.
+    """
     subs: Dict[str, Any] = {}
+    deleted = False
+
+    def unknown(what: str) -> None:
+        if paying and not deleted:
+            raise _NotInStripe(what)
+        if not deleted:
+            logger.error("ALERT account deletion goes ahead although Stripe has no %s; our row shows nothing live", what)
+
     if customer_id:
+        try:
+            deleted = bool(field(stripe.Customer.retrieve(customer_id), "deleted"))
+        except stripe.InvalidRequestError as e:
+            if not is_missing(e):
+                raise
+            unknown(f"customer {customer_id}")
+        # First, so one paid at the last moment is in the list below.
+        expire_open_checkouts(customer_id)
         try:
             page = stripe.Subscription.list(customer=customer_id, status="all", limit=100)
             for item in page.auto_paging_iter():
                 subs[item["id"]] = item
         except stripe.InvalidRequestError as e:
-            # A customer already deleted in Stripe has nothing left to bill.
-            if getattr(e, "code", None) != "resource_missing":
+            # Decided above: deleted in Stripe, or nothing live on our side.
+            if not is_missing(e):
                 raise
     if subscription_id and subscription_id not in subs:
         try:
             subs[subscription_id] = stripe.Subscription.retrieve(subscription_id)
         except stripe.InvalidRequestError as e:
-            if getattr(e, "code", None) != "resource_missing":
+            if not is_missing(e):
                 raise
+            unknown(f"subscription {subscription_id}")
     changed = 0
     for sid, sub in subs.items():
         if field(sub, "status") in BILLABLE and not field(sub, "cancel_at_period_end"):
             stripe.Subscription.modify(sid, cancel_at_period_end=True)
             changed += 1
     return changed
+
+
+def _may_still_be_billed(row: Subscription) -> bool:
+    """What our row says: a live Stripe subscription, or a paid plan whose
+    period is not over (an unpaid one keeps its plan and can be paid again)."""
+    if row.has_live_stripe_subscription:
+        return True
+    end = row.current_period_end
+    if end is None or row.plan in (FREE, BETA_DEFAULT):
+        return False
+    return (end if end.tzinfo else end.replace(tzinfo=timezone.utc)) > datetime.now(timezone.utc)
 
 
 async def cancel_stripe(subscription: Optional[Subscription]) -> None:
@@ -92,7 +146,16 @@ async def cancel_stripe(subscription: Optional[Subscription]) -> None:
     if not customer_id and not subscription_id:
         return
     try:
-        changed = await asyncio.to_thread(_cancel_stripe_sync, customer_id, subscription_id)
+        changed = await asyncio.to_thread(
+            _cancel_stripe_sync, customer_id, subscription_id, _may_still_be_billed(subscription)
+        )
+    except _NotInStripe as e:
+        logger.error(
+            "ALERT account deletion refused for user %s: our row shows a subscription that may still bill, "
+            "and Stripe has no %s. Is this the right key and mode? Nothing was deleted.",
+            subscription.user_id, e,
+        )
+        raise DeletionStepFailed("billing", STILL_BILLED)
     except stripe.StripeError as e:
         logger.warning("Account deletion: Stripe cancel failed (%s)", type(e).__name__)
         raise DeletionStepFailed("billing")
@@ -234,14 +297,27 @@ async def delete_account(db: AsyncSession, claims: Dict[str, Any]) -> List[str]:
     sub = claims["sub"]
     result = await db.execute(select(User).where(User.cognito_id == sub))
     user = result.scalar_one_or_none()
-    subscription = None
-    if user is not None:
-        r = await db.execute(select(Subscription).where(Subscription.user_id == user.id))
-        subscription = r.scalar_one_or_none()
-
-    await cancel_stripe(subscription)
-    await delete_revenuecat_subscriber(sub)
-    await delete_rows(db, sub, user, subscription.stripe_customer_id if subscription else None)
+    if user is None:
+        await delete_revenuecat_subscriber(sub)
+        await delete_rows(db, sub, None)
+    else:
+        await db.close()  # only read so far: give the connection back while we wait
+        try:
+            async with checkout_lock(db, user.id):
+                # Read under the lock: a checkout may just have saved the customer.
+                r = await db.execute(
+                    select(Subscription)
+                    .where(Subscription.user_id == user.id)
+                    .execution_options(populate_existing=True)
+                )
+                subscription = r.scalar_one_or_none()
+                await db.close()
+                await cancel_stripe(subscription)
+                await delete_revenuecat_subscriber(sub)
+                await delete_rows(db, sub, user, subscription.stripe_customer_id if subscription else None)
+        except BillingBusy as e:
+            logger.warning("Account deletion: billing is busy (%s)", e)
+            raise DeletionStepFailed("billing")
     await delete_cognito_user(cognito_username(claims))
     logger.info("Account deletion finished for sub hash %s", hash_sub(sub)[:12])
     return ["billing", "store_entitlements", "data", "identity"]
