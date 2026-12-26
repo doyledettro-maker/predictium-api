@@ -200,7 +200,13 @@ Doyle's rule (2026-12-25), in order:
 2. **If we lose, it is a full refund.** Access ends by exactly the rules above.
 3. **If we win, the plan still ends when the paid period does.** Winning changes nothing.
 
-**How it works.** Any of the five dispute events makes the API read the disputes on that payment from Stripe and apply what it finds. It never goes by which event came, or by the status inside it, so repeated, late, missing and out-of-order events end in the same place. If every one is lost, the next checkout finds the dispute on the customer's payments. The API writes the dispute ids on the subscription in Stripe (metadata `stopped_by_dispute`), so it acts once and logs one `ALERT` for each. No database change is needed.
+**Doyle confirmed four consequences** (2026-12-25):
+- A past-due customer who disputes an earlier payment: we stop charging the card for the unpaid renewal, their usual past-due access runs on, and they can pay it themselves.
+- A won dispute still ends founder pricing, because the plan ends. Support can prevent it by hand (step 2 below).
+- After a win, "renew" pressed in the portal is undone.
+- A dispute on an old, ended subscription does not stop the person's newer one.
+
+**How it works.** Any of the five dispute events makes the API read the disputes on that payment from Stripe and apply what it finds. It never goes by which event came, or by the status inside it, so repeated, late, missing and out-of-order events end in the same place. If every one is lost, the next checkout finds the dispute on the customer's payments. The API writes the dispute ids on the subscription in Stripe (metadata `stopped_by_dispute`), so it acts once for each. The `ALERT` is logged before the change, so a retry may repeat it but it is never lost. No database change is needed.
 
 **What counts:**
 
@@ -217,7 +223,7 @@ Doyle's rule (2026-12-25), in order:
 | account credit or a plan change in the current period | lost: nothing is canceled automatically, as with refunds; a person decides |
 | a subscription that has already ended | nothing to stop. A newer subscription of the same person is left alone. |
 | a payment already refunded in full | the refund ended it already; the dispute adds nothing. A partial refund and a lost dispute add up. |
-| a customer who is past due | the plan does not renew, **and we stop charging the card for the unpaid renewal** (`auto_advance: false` on the open invoice). Access runs as for anyone past due, at most 21 days. They can still pay the invoice themselves in the portal; the plan then ends with that period. |
+| a customer who is past due | the plan does not renew, **and we stop charging the card for the unpaid renewal** (`auto_advance: false` on the open invoice). Access runs as for anyone past due, at most 21 days. They can still pay the invoice themselves in the portal; the plan then ends with that period. If they do not, see "Nobody is stranded". |
 | a duplicate subscription | only that one stops or ends |
 | the customer presses "renew" in the portal | the API sets the plan to end again |
 
@@ -225,14 +231,27 @@ Doyle's rule (2026-12-25), in order:
 
 **When a dispute opens (support).** `ALERT dispute ...` names the dispute and the subscription.
 1. Answer it in the Stripe Dashboard before its deadline. The API never does. You cannot refund that payment while the dispute is open.
-2. **To let the plan renew after all,** for example after a mistake at the bank: in the Dashboard, set the subscription's `stopped_by_dispute` metadata to `keep`, then press "Don't cancel". In that order, or the API ends it again. Do it while the subscription is still running. A later dispute on it only logs an `ALERT`.
+2. **To let the plan renew after all**, for example after a mistake at the bank: in the Dashboard, set the subscription's `stopped_by_dispute` metadata to `keep`, then press "Don't cancel". In that order, or the API ends it again. Do it while the subscription is still running. A later dispute on it only logs an `ALERT`. `keep` also leaves card retries alone, but does not restart ones we already stopped: if a renewal is unpaid, turn on automatic collection on that invoice in the Dashboard as well.
 3. **`ALERT lost dispute ...`** means we lost, but it was not clear that everything paid for this period went back, so access goes on until the period ends. If it should end now, cancel the subscription by hand. A bank's amount can also be a little lower than the payment because of exchange rates, so expect this for buyers who pay in another currency.
 
-**If a renewal has just been charged when the dispute arrives,** that period is paid for, and the plan ends when it does.
+**Nobody is stranded.** With the retries stopped, Stripe would leave an unpaid annual renewal past due for up to a year, with no access and every checkout refused. So once the past-due allowance (21 days) is over, pressing Subscribe voids the unpaid invoices, ends the old plan and opens the new checkout.
+- **Never charged twice:** the void comes first, and a voided invoice cannot be paid. If they paid it a moment earlier, Stripe refuses the void, the plan is theirs, and checkout answers 409.
+- The new plan is at full price: the paid one has ended, by the usual rule.
+- Within the allowance nothing is voided. Checkout answers 409 and the portal is where they pay.
+- **The billing page must offer Subscribe** when `status` is `past_due` and `products` is empty, not only the portal.
+- Do not void a disputed customer's unpaid renewal by hand unless the plan should end: with nothing left to pay for the period, the API ends it. To forgive the invoice, set `keep` first.
+
+**Known: a dispute in the hour around a renewal.** Stripe moves the subscription to the new period first, makes a draft invoice, and charges it about an hour later. If the dispute arrives in that hour, the renewal is still charged, and the plan ends at the end of that new period. We do not stop the draft: Stripe already shows the new period as active, so the customer would have it, up to a year, without paying. To prevent the charge, cancel the subscription by hand within the hour, which also ends access. The same goes for a renewal charged just before the dispute.
 
 **Stripe has a setting for this too:** "Manage disputed payments" in the billing settings ([docs](https://docs.stripe.com/billing/subscriptions/cancel#configure-automatic-cancellation-after-a-dispute)). Choose **cancel at the end of the period**, as a second safety net, or leave it off. **Never "cancel immediately",** which would take access away while a dispute is open. With the setting on, Stripe may set a kept plan to end again. It covers the whole account, so ask Doyle before changing it in live mode.
 
 With Managed Payments, Stripe answers the dispute for us. Access stays ours, by the same rule.
+
+**Try disputes in TEST,** with a test clock where time has to pass (nothing here has run against Stripe yet):
+- one won, one lost, one inquiry, and "renew" pressed in the portal while one is open;
+- a customer who is past due: `auto_advance: false` really stops the retries, and the invoice can still be paid in the portal;
+- **an annual renewal unpaid for more than 21 days, with a dispute:** Subscribe voids the old invoice, ends the old subscription and opens a checkout, and the person is charged once;
+- the same while a payment of that old invoice is still processing: Stripe must refuse the void, and checkout must sell nothing.
 
 ## ALERT lines (for the Slack alarm)
 
@@ -428,8 +447,10 @@ Both should be 0 in production if the TEST run used its own database. If not, st
 1. Doyle's word.
 2. Run 012 on production and check it with the queries at the end of the file.
 3. Merge. The image builds and is pushed as `:latest`.
-4. Deploy, then try sign-in, `/billing/subscription` and `/billing/entitlements`.
-5. Also try `DELETE /me` on a throwaway account made for this, because this build changes that path even while nothing is on sale. Expect a 202, the account gone, and the same token refused with a 401 afterwards.
+4. **Add Disputes read and Invoices write to the Stripe key** (a restricted key; a normal secret key has them). Before the deploy, because the new build reads disputes for every refund and some checkouts.
+5. Deploy, then try sign-in, `/billing/subscription` and `/billing/entitlements`.
+6. **Only then add the five `charge.dispute` events** to the webhook endpoint, ten to fifteen. The build before this one acknowledges them and does nothing, so they would be lost.
+7. Also try `DELETE /me` on a throwaway account made for this, because this build changes that path even while nothing is on sale. Expect a 202, the account gone, and the same token refused with a 401 afterwards.
 
 **Rolling back:** redeploy the previous image. **Leave 012 in place and do not run 011:** the old build works with 012, and 011 would refuse the new plan names. **Once billing is live, fix forward instead.** The previous build cannot open a checkout, answers 200 to webhooks it failed to apply (so Stripe never sends them again), and reads an unknown price as `free`, which would lock out people who pay.
 

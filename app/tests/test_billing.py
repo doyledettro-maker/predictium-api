@@ -221,7 +221,8 @@ class FakeStripe:
         for target, name in (
             (stripe.Subscription, "list"), (stripe.Subscription, "retrieve"), (stripe.Invoice, "list"),
             (stripe.Subscription, "cancel"), (stripe.InvoicePayment, "list"), (stripe.Refund, "list"),
-            (stripe.Subscription, "modify"), (stripe.Invoice, "modify"), (stripe.Dispute, "list"),
+            (stripe.Subscription, "modify"), (stripe.Invoice, "modify"), (stripe.Invoice, "void_invoice"),
+            (stripe.Dispute, "list"),
             (stripe.Charge, "list"), (stripe.Charge, "retrieve"),
             (stripe.Customer, "create"), (stripe.Customer, "retrieve"),
             (stripe.checkout.Session, "create"), (stripe.checkout.Session, "list"),
@@ -282,7 +283,7 @@ class FakeStripe:
         self.invoices[f"in_{n}"] = {
             "id": f"in_{n}", "customer": sub.get("customer", "cus_1"), "status": status, "created": created,
             "total": total, "amount": amount, "starting_balance": balance, "ending_balance": 0,
-            "auto_advance": status == "open", "paid_with": intent if status == "paid" and amount else None,
+            "auto_advance": status in ("open", "draft"), "paid_with": intent if status == "paid" and amount else None,
             "lines": {"object": "list", "has_more": False, "data": [{"amount": a} for a in (lines or [total])]},
             "parent": {"subscription_details": {"subscription": sid, "metadata": sub.get("metadata", {})}}}
         return intent
@@ -348,6 +349,16 @@ class FakeStripe:
         assert self.invoices[iid]["status"] == "open"
         self.changed.append(iid)
         self.invoices[iid]["auto_advance"] = auto_advance
+
+    def invoice_void_invoice(self, iid):
+        invoice = self.invoices[iid]
+        if invoice["status"] not in ("open", "uncollectible"):
+            raise stripe.InvalidRequestError("You can only void an open or uncollectible invoice", "id")
+        invoice["status"] = "void"
+        self.changed.append(iid)
+        sid = invoice["parent"]["subscription_details"]["subscription"]
+        if self.subs[sid]["status"] == "past_due":  # Stripe looks at the last invoice that is not void
+            self.subs[sid]["status"] = "active"
 
     def subscription_cancel(self, sid, prorate, invoice_now):
         assert (prorate, invoice_now) == (False, False)

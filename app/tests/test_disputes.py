@@ -250,13 +250,13 @@ def test_disputing_a_duplicate_touches_only_that_one(world, monkeypatch):  # noq
 # --- past due --------------------------------------------------------------------
 
 
-def past_due(w):  # noqa: F811
-    """Their renewal failed yesterday. Returns the last payment that worked."""
-    old, now = start(w, days_ago=31), int(time.time())
+def past_due(w, days=1, period=30):  # noqa: F811
+    """Their renewal failed `days` ago. Returns the last payment that worked."""
+    old, now = start(w, days_ago=days + period), int(time.time())
     s = w.stripe_subs["sub_1"]
     s["status"] = "past_due"
-    s["items"]["data"][0].update(current_period_start=now - DAY, current_period_end=now + 29 * DAY)
-    w.stripe.bill("sub_1", now - DAY, status="open")
+    s["items"]["data"][0].update(current_period_start=now - days * DAY, current_period_end=now + (period - days) * DAY)
+    w.stripe.bill("sub_1", now - days * DAY, status="open")
     return old
 
 
@@ -290,6 +290,105 @@ def test_a_card_that_fails_without_a_dispute_is_still_retried(world, monkeypatch
     updated(world, monkeypatch)
     assert buy(world).status_code == 409
     assert world.stripe.changed == [] and world.stripe.invoices["in_2"]["auto_advance"] is True
+
+
+def test_only_open_invoices_are_touched(world, monkeypatch):  # noqa: F811
+    dispute = world.stripe.dispute(past_due(world))
+    for status in ("draft", "uncollectible", "void", "paid"):
+        world.stripe.bill("sub_1", int(time.time()) - 3600, status=status)
+        world.stripe.invoices[f"in_{len(world.stripe.invoices)}"]["auto_advance"] = True
+    assert send(world, monkeypatch, dispute).status_code == 200
+    assert world.stripe.changed == ["sub_1", "in_2"]
+
+
+def test_keep_leaves_the_retries_running(world, monkeypatch):  # noqa: F811
+    dispute = world.stripe.dispute(past_due(world, days=25, period=365))
+    world.stripe_subs["sub_1"]["metadata"] = {DISPUTE_MARK: "keep"}
+    send(world, monkeypatch, dispute)
+    assert buy(world).status_code == 409  # and nothing is ended behind their back
+    assert world.stripe.invoices["in_2"]["auto_advance"] is True and world.stripe.invoices["in_2"]["status"] == "open"
+    assert renews(world) and world.stripe.canceled == []
+
+
+def stranded(w, monkeypatch, told=True, days=25):  # noqa: F811
+    """An annual renewal unpaid for 25 days, and then a dispute."""
+    dispute = w.stripe.dispute(past_due(w, days=days, period=365))
+    if told:
+        assert send(w, monkeypatch, dispute).status_code == 200
+        assert w.stripe.invoices["in_2"]["status"] == "open" and w.stripe.canceled == []  # still theirs to pay
+
+
+@pytest.mark.parametrize("told", [True, False])
+def test_an_unpaid_annual_renewal_does_not_strand_anyone(world, monkeypatch, told):  # noqa: F811
+    stranded(world, monkeypatch, told)
+    assert world.client.get("/billing/entitlements").json()["products"] == ([] if told else ["pro"])
+    assert buy(world).status_code == 200
+    # The old invoice can never be paid beside the new plan.
+    assert world.stripe.invoices["in_2"]["status"] == "void" and world.stripe.canceled == ["sub_1"]
+    assert "discounts" not in checkout_params(world) and state(world) == OVER
+
+
+def test_every_unpaid_invoice_is_voided_the_current_one_last(world, monkeypatch):  # noqa: F811
+    stranded(world, monkeypatch)
+    world.stripe.bill("sub_1", int(time.time()) - 24 * DAY, status="uncollectible")
+    world.stripe.changed.clear()
+    assert buy(world).status_code == 200
+    assert world.stripe.changed == ["in_2", "in_3"]
+
+
+def test_within_the_allowance_the_plan_is_left_to_be_paid(world, monkeypatch):  # noqa: F811
+    stranded(world, monkeypatch, days=20)
+    assert buy(world).status_code == 409
+    assert world.stripe.invoices["in_2"]["status"] == "open" and world.stripe.canceled == []
+
+
+def test_where_past_due_opens_nothing_there_is_no_allowance_to_wait_for(world, settings, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(settings, "past_due_grants_access", False)
+    stranded(world, monkeypatch, days=2)
+    assert buy(world).status_code == 200 and world.stripe.invoices["in_2"]["status"] == "void"
+
+
+def test_without_a_dispute_an_unpaid_renewal_stays_stripes_to_end(world):  # noqa: F811
+    past_due(world, days=25, period=365)
+    assert buy(world).status_code == 409 and world.stripe.changed == world.stripe.canceled == []
+
+
+@pytest.mark.parametrize("paid_now", [True, False])
+def test_an_invoice_stripe_will_not_void(world, monkeypatch, paid_now):  # noqa: F811
+    stranded(world, monkeypatch)
+
+    def refuse(iid):
+        if paid_now:  # they paid it in the portal a second ago
+            world.stripe.invoices[iid].update(status="paid", paid_with="pi_late")
+            world.stripe_subs["sub_1"]["status"] = "active"
+        raise stripe.InvalidRequestError("not open", "id")
+    monkeypatch.setattr(stripe.Invoice, "void_invoice", staticmethod(refuse))
+    assert buy(world).status_code == (409 if paid_now else 503)
+    assert world.stripe.sessions == {} and world.stripe.canceled == []  # nothing sold beside it
+    assert state(world)[:2] == ((["pro"], "active") if paid_now else ([], "past_due"))
+
+
+@pytest.mark.parametrize("by", ["an event", "a checkout"])
+def test_a_run_cut_short_between_void_and_cancel_is_finished(world, monkeypatch, by):  # noqa: F811
+    stranded(world, monkeypatch)
+    real = stripe.Subscription.cancel
+
+    def down(sid, **kw):
+        raise stripe.APIConnectionError("down")
+    monkeypatch.setattr(stripe.Subscription, "cancel", staticmethod(down))
+    assert buy(world).status_code == 503 and world.stripe.sessions == {}
+    assert world.stripe_subs["sub_1"]["status"] == "active"  # as Stripe would show it
+    monkeypatch.setattr(stripe.Subscription, "cancel", real)
+    assert (updated(world, monkeypatch) if by == "an event" else buy(world)).status_code == 200
+    assert world.stripe.canceled == ["sub_1"] and state(world) == OVER
+
+
+def test_a_voided_invoice_beside_a_paid_one_ends_nothing(world, monkeypatch):  # noqa: F811
+    dispute = world.stripe.dispute(start(world))
+    world.stripe.bill("sub_1", int(time.time()) - DAY, status="void")  # a plan change that was never paid
+    send(world, monkeypatch, dispute)
+    updated(world, monkeypatch)
+    assert buy(world).status_code == 409 and state(world) == OPEN and world.stripe.canceled == []
 
 
 # --- events lost, choices made elsewhere ------------------------------------------
@@ -382,6 +481,20 @@ def test_stripe_down_is_retried_and_ended_in_between_is_fine(world, monkeypatch)
         assert send(world, monkeypatch, dispute).status_code == 500 and state(world) == OPEN
     monkeypatch.setattr(stripe.Subscription, "modify", staticmethod(ended))
     assert send(world, monkeypatch, dispute).status_code == 200 and state(world) == OVER
+
+
+def test_a_lost_reply_never_loses_the_alert(world, monkeypatch, caplog):  # noqa: F811
+    dispute, real = world.stripe.dispute(start(world)), stripe.Subscription.modify
+
+    def lost_reply(sid, **kw):
+        real(sid, **kw)
+        raise stripe.APIConnectionError("reply lost")
+    monkeypatch.setattr(stripe.Subscription, "modify", staticmethod(lost_reply))
+    assert send(world, monkeypatch, dispute).status_code == 500
+    monkeypatch.setattr(stripe.Subscription, "modify", real)
+    assert send(world, monkeypatch, dispute).status_code == 200
+    assert not renews(world) and world.stripe.changed == ["sub_1"]
+    assert "ALERT dispute dp_1 on sub_1" in caplog.text
 
 
 def test_a_dispute_without_a_payment_id_is_found_by_its_charge(world, monkeypatch):  # noqa: F811

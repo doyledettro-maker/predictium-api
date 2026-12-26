@@ -398,16 +398,19 @@ class StripeService:
                     "given back. Nothing was changed. If it was, cancel the subscription in Stripe by hand."
                 )
             return sub
-        sid = sub["id"]
+        ended = await self._cancel_now(sub["id"])
+        logger.info(f"Canceled {sub['id']}: its current period was fully refunded")
+        return ended
+
+    async def _cancel_now(self, sid: str) -> Any:
         try:
-            ended = await asyncio.to_thread(stripe.Subscription.cancel, sid, prorate=False, invoice_now=False)
+            return await asyncio.to_thread(stripe.Subscription.cancel, sid, prorate=False, invoice_now=False)
         except stripe.InvalidRequestError:
             # Someone else canceled it in between, or a lost reply to our own.
             ended = await asyncio.to_thread(self.retrieve_subscription, sid)
             if _is_live(ended):
                 raise
-        logger.info(f"Canceled {sid}: its current period was fully refunded")
-        return ended
+            return ended
 
     def disputes_on(self, payment_intent: str) -> List[Any]:
         """The real disputes on one payment. There can be several."""
@@ -455,6 +458,15 @@ class StripeService:
             change["metadata"] = {DISPUTE_MARK: " ".join([KEEP] * keep + ids[-10:])}
         if not keep and not _will_not_renew(sub):
             change["cancel_at_period_end"] = True
+        if new:
+            # Before the change: if Stripe saves it and its reply is lost, the
+            # retry finds the dispute noted. Better said twice than never.
+            logger.error(
+                f"ALERT dispute {', '.join(new)} on {sid}: "
+                + ("somebody chose to keep this plan, so it still renews. " if keep
+                   else "it will not renew, and they keep access until it ends. ")
+                + "Answer it in Stripe before the deadline."
+            )
         if change:
             try:
                 sub = await asyncio.to_thread(stripe.Subscription.modify, sid, **change)
@@ -464,18 +476,55 @@ class StripeService:
                 if _is_live(sub):
                     raise
                 return sub
-        if new:
-            logger.error(
-                f"ALERT dispute {', '.join(new)} on {sid}: "
-                + ("somebody chose to keep this plan, so it still renews. " if keep
-                   else "it will not renew, and they keep access until it ends. ")
-                + "Answer it in Stripe before the deadline."
-            )
-        elif change:
+        if change and not new:
             logger.info(f"{sid} was set to renew again after a dispute; it still ends with its paid period")
         if not keep and _get(sub, "status") == "past_due":
             await asyncio.to_thread(self._stop_retries, sid)
         return sub
+
+    async def _end_if_never_paid(self, sub: Any, unpaid_since: Optional[datetime] = None) -> Any:
+        """End a disputed plan whose renewal was never paid, so its owner can
+        buy again. We stopped the retries, so Stripe will not end it before
+        the period does, which can be a year away.
+
+        `unpaid_since` is given at checkout: once the past-due allowance is
+        over, the unpaid invoices are voided. That comes FIRST. A voided
+        invoice can no longer be paid, so nobody pays for the old plan and
+        the new one. If they paid it a moment ago Stripe refuses, and the
+        plan is theirs. Voiding can make the subscription read active, so a
+        run cut short here is finished by the next event or checkout.
+        """
+        noted = _get(_get(sub, "metadata", {}), DISPUTE_MARK, "").split()
+        if not _is_live(sub) or not noted or KEEP in noted:
+            return sub
+        sid, settings = sub["id"], self.settings
+        allowed = timedelta(days=settings.past_due_access_days if settings.past_due_grants_access else 0)
+        if unpaid_since and unpaid_since + allowed <= datetime.now(timezone.utc):
+            try:
+                await asyncio.to_thread(self._void_unpaid, sid)
+            except stripe.InvalidRequestError:
+                sub = await asyncio.to_thread(self.retrieve_subscription, sid)
+                if _get(sub, "status") not in GOOD_STRIPE_STATUSES:
+                    raise
+        if not await asyncio.to_thread(self._only_voided, sub):
+            return sub
+        logger.info(f"Ending {sid}: disputed, and its renewal was never paid")
+        return await self._cancel_now(sid)
+
+    def _void_unpaid(self, subscription_id: str) -> None:
+        # Oldest first: the current one decides, so it is the last to go.
+        newest_first = _get(stripe.Invoice.list(subscription=subscription_id, limit=100), "data", [])
+        for invoice in reversed(newest_first):
+            if _get(invoice, "status") in ("open", "uncollectible"):
+                stripe.Invoice.void_invoice(invoice["id"])
+
+    def _only_voided(self, sub: Any) -> bool:
+        """The current period was billed, never paid, and no longer can be."""
+        start = _period_start(sub)
+        if not start:
+            return False
+        page = stripe.Invoice.list(subscription=sub["id"], created={"gte": start - 3600}, limit=100)
+        return {_get(i, "status") for i in _get(page, "data", [])} - {"draft"} == {"void"}
 
     def _stop_retries(self, subscription_id: str) -> None:
         """Their renewal is unpaid: stop charging the card for it. It can
@@ -685,6 +734,8 @@ class StripeService:
         for cid in {_get(s, "customer") for s in subs if _is_live(s) and _get(s, "customer")}:
             disputed.update(await asyncio.to_thread(self.disputed_subscriptions, cid))
         subs = [await self._stop_renewal(s, disputed.get(s["id"], [])) for s in subs]
+        unpaid = await asyncio.to_thread(self.retrying_since, subs)
+        subs = [await self._end_if_never_paid(s, unpaid.get(s["id"])) for s in subs]
         await self.record_lapse(db, row, subs)
         try:
             self._settle(row, subs, await asyncio.to_thread(self.retrying_since, subs))
@@ -838,6 +889,7 @@ class StripeService:
                 "If it is still open, answer it in Stripe before the deadline."
             )
         stripe_sub = await self._stop_renewal(stripe_sub, dispute.ids if dispute else [])
+        stripe_sub = await self._end_if_never_paid(stripe_sub)
         stripe_status = _get(stripe_sub, "status", "")
         subs = [stripe_sub]
         plan = plan_for_price(subscription_price_id(stripe_sub), self.settings)
