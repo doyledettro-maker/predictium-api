@@ -95,9 +95,9 @@ def test_price_mapping_round_trips_and_empty_never_matches(settings):
 CUTOFF = datetime(2027, 1, 1, 6, 0, tzinfo=timezone.utc)
 
 
-def decide(created=None, signed_up=None, ended=None):
+def decide(created=None, signed_up=None, ended=None, **kw):
     return catalog.founder_decision(
-        user_created_at=created, signed_up_at=signed_up, paid_subscription_ended_at=ended)
+        user_created_at=created, signed_up_at=signed_up, paid_subscription_ended_at=ended, **kw)
 
 
 def test_the_cutoff_is_1159pm_central_on_december_31():
@@ -113,7 +113,8 @@ def test_the_cutoff_is_1159pm_central_on_december_31():
 def test_the_cutoff_is_not_a_setting(monkeypatch):
     from app.config import Settings
 
-    assert not [f for f in Settings.model_fields if "cutoff" in f or "founder" in f and "coupon" not in f]
+    assert [f for f in Settings.model_fields if "cutoff" in f or "founder" in f and "coupon" not in f] == [
+        "founder_exception_subs"]  # single accounts, never a date
     monkeypatch.setenv("FOUNDER_CUTOFF_UTC", "2030-01-01T00:00:00Z")
     Settings()  # a leftover variable is ignored, not honoured
     assert decide(signed_up=datetime(2028, 1, 1, tzinfo=timezone.utc)) is False
@@ -132,6 +133,9 @@ def test_founder_rule():
     assert decide() is None
     assert decide(created=after, signed_up=after) is False
     assert decide(created=datetime(2026, 12, 1)) is True  # naive reads as UTC
+    # An exception stands in for the date, known or not.
+    assert decide(signed_up=after, excepted=True) is decide(excepted=True) is True
+    assert decide(signed_up=after, ended=after, excepted=True) is False
     # A paid subscription that ended beats everything.
     assert decide(created=before, signed_up=before, ended=before) is False
 

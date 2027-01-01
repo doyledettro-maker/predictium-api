@@ -7,7 +7,7 @@ Doyle's rulings:
 - **Tennis** is a separate, higher tier, priced by Doyle (2026-11-13).
 - A **Pro + Tennis bundle**, monthly or annual (2026-11-13).
 - **No day pass and no season pass** (2026-11-13).
-- **Founders get 50% off for as long as they stay subscribed.** Sign-ups count through 11:59 PM CT on Thursday, December 31, 2026 (2026-12-09).
+- **Founders get 50% off for as long as they stay subscribed.** Sign-ups count through 11:59 PM CT on Thursday, December 31, 2026 (2026-12-09, confirmed 2027-01-01). Doyle can honor a single account that came later; see "Exceptions" under Founders.
 - **A founder who cancels loses founder pricing** (2026-11-27). This replaces the ruling of 2026-11-14 that founders keep it after cancelling.
 - **Tennis opens first** (2026-12-25). Pro and the bundle go on sale later.
 - **People keep access while Stripe retries a failed card** (2026-12-25).
@@ -278,6 +278,7 @@ With Managed Payments, Stripe answers the dispute for us. Access stays ours, by 
 | `ALERT user` | the end of founder pricing needs a decision |
 | `ALERT Stripe has no`, `ALERT Stripe mode mix-up` | probably the wrong key or mode |
 | `ALERT founder checkout refused` | the founder coupon is not configured |
+| `ALERT FOUNDER_EXCEPTION_SUBS` | a malformed entry in the list of founder exceptions, logged once at startup |
 | `ALERT unmatched Stripe webhook` | an event for nobody we know |
 | `ALERT account deletion` | see "Finishing a refused deletion" |
 
@@ -315,6 +316,15 @@ A founder's account was created before the cutoff, and no paid subscription of t
 - **If Cognito cannot answer,** checkout answers 503 and opens nothing. It never charges full price or gives half price on a guess. Reads answer `founder: null`.
 - It needs `cognito-idp:ListUsers` on the user pool, the permission the daily traffic report's new-account count already uses.
 
+**Exceptions.** Doyle can honor an account that signed up after the close (2027-01-01). `FOUNDER_EXCEPTION_SUBS` lists the account ids (Cognito `sub`), separated by commas.
+- An account on the list is a founder everywhere: at checkout (FOUNDER50), in `/billing/subscription` and in `/billing/entitlements`. Cognito is not asked when it was created.
+- **It replaces the date and nothing else.** A paid subscription that ends still ends founder pricing, for good.
+- Empty or unset means nobody, which is the rule above and no more.
+- **The ids are personal data.** Keep the setting in the secret store. Never put an id in this repo, a pull request, a ticket, a chat or a log. The API never prints them, not even in a startup error.
+- **An entry that is not an account id is ignored,** the API starts anyway, and it logs `ALERT FOUNDER_EXCEPTION_SUBS has 1 malformed entry(s), ignored`. Correct entries beside it still count. An id that is well formed but belongs to nobody cannot be noticed, so after a change check that the person's own billing page shows the founder price.
+- It is read at startup: restart or redeploy the API after changing it.
+- The id belongs to one account. If the person deletes the account and signs up again, the new one is not on the list.
+
 **When founder pricing ends.** Only when a subscription that was really paid for is over in Stripe (`canceled`), whether the person canceled it or Stripe did after failed payments.
 
 | what happened | founder pricing |
@@ -348,6 +358,7 @@ A founder's account was created before the cutoff, and no paid subscription of t
   - every configured price exists, is active and is in the key's mode, and once Managed Payments is on, has `tax_behavior` `exclusive`;
   - FOUNDER50 is 50% off with duration forever, has no redemption limit, end date or product limit, and has **no active customer-facing promotion code**;
   - every retired price is archived;
+  - no entry in `FOUNDER_EXCEPTION_SUBS` is malformed. It prints how many accounts are on the list, never which;
   - the Cognito account lookup works, tried on one account it does not name. **Run it with the API's own AWS role** (inside the deployed container), or this line says nothing about production;
   - the two settings above.
 

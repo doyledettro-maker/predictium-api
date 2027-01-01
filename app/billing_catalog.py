@@ -137,6 +137,7 @@ def plan_for_price(price_id: Optional[str], settings: Settings) -> Optional[str]
 # January 1, 2027. Fixed by Doyle and the same instant the website uses
 # (Predictium_Front_End lib/founder-offer.ts). It is deliberately not a
 # setting: nothing an environment leaves out may turn everyone into a founder.
+# Single accounts honored after it are in Settings.founder_exceptions.
 FOUNDER_CUTOFF = datetime(2027, 1, 1, 6, 0, 0, tzinfo=timezone.utc)
 
 
@@ -145,6 +146,7 @@ def founder_decision(
     user_created_at: Optional[datetime],
     signed_up_at: Optional[datetime],
     paid_subscription_ended_at: Optional[datetime],
+    excepted: bool = False,
 ) -> Optional[bool]:
     """Whether founder pricing applies, or None when it cannot be told yet.
 
@@ -156,9 +158,14 @@ def founder_decision(
     `signed_up_at` is the Cognito account's creation time. `user_created_at`
     is only the first time our API saw them, which can be weeks later, so it
     can prove a founder (the account existed by then) but never rule one out.
+
+    `excepted` is that Doyle honors this account although it came too late
+    (Settings.founder_exceptions). It stands in for the date and nothing else.
     """
     if paid_subscription_ended_at is not None:
         return False
+    if excepted:
+        return True
     if any(t is not None and _utc(t) < FOUNDER_CUTOFF for t in (signed_up_at, user_created_at)):
         return True
     return False if signed_up_at is not None else None
