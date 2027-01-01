@@ -275,10 +275,10 @@ With Managed Payments, Stripe answers the dispute for us. Access stays ours, by 
 | `ALERT invoice` | a partly paid invoice keeps someone from buying again; see "Nobody is stranded" |
 | `ALERT refund` | a refund we could not judge, or one that bounced |
 | `ALERT live subscription`, `ALERT <n> live Stripe subscriptions` | a duplicate, or one on the wrong customer or price |
+| `ALERT checkout refused` | a live key and a price id, but `PAID_LAUNCH` is off: nothing was sold |
 | `ALERT user` | the end of founder pricing needs a decision |
 | `ALERT Stripe has no`, `ALERT Stripe mode mix-up` | probably the wrong key or mode |
 | `ALERT founder checkout refused` | the founder coupon is not configured |
-| `ALERT checkout refused` | a live key and a price id, but `PAID_LAUNCH` is off: nothing was sold |
 | `ALERT unmatched Stripe webhook` | an event for nobody we know |
 | `ALERT account deletion` | see "Finishing a refused deletion" |
 
