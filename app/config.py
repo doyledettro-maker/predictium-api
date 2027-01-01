@@ -3,11 +3,13 @@ Application configuration using Pydantic Settings.
 All settings are loaded from environment variables.
 """
 
+import re
+from datetime import datetime
 from functools import lru_cache
-from typing import List
+from typing import Any, List, Optional
 from urllib.parse import quote, urlsplit, urlunsplit
 
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -60,9 +62,13 @@ class Settings(BaseSettings):
     stripe_retired_price_ids: str = ""
     # FOUNDER50: percent_off 50, duration forever. Applied server-side to a
     # founder's checkout. Empty refuses a founder's checkout (503) rather than
-    # charging them full price. Who is a founder is not a setting: see
-    # app.billing_catalog.FOUNDER_CUTOFF.
+    # charging them full price.
     stripe_founder_coupon_id: str = ""
+    # The moment paid plans go on sale, in UTC: 2027-02-01T15:00:00Z. Accounts
+    # created before it are founders (Doyle, 2027-01-01). Unset: nothing is on
+    # sale, every account is a founder, and a live checkout is refused. Once
+    # it has been set, never move it earlier: people were told they are in.
+    founder_cutoff_utc: Optional[datetime] = None
     # Stripe Managed Payments (Stripe as merchant of record) on new Checkout
     # Sessions. Chosen, waiting for Stripe's approval: off means the session is built exactly as if this
     # did not exist. Read docs/BILLING_CONTRACT.md before turning it on.
@@ -84,9 +90,24 @@ class Settings(BaseSettings):
     # Stripe Dashboard: 14 days, plus 3 for Stripe to redeliver, plus slack.
     past_due_access_days: int = 21
     # True from paid launch. Startup then refuses a configuration that would
-    # be wrong for paying users: no founder coupon (founders cannot check out)
-    # or the beta auto-grant once Pro is on sale.
+    # be wrong for paying users: no founder coupon (founders cannot check out),
+    # no founder cutoff, or the beta auto-grant once Pro is on sale.
     paid_launch: bool = False
+
+    @field_validator("founder_cutoff_utc", mode="before")
+    @classmethod
+    def _cutoff_is_explicit_utc(cls, value: Any) -> Any:
+        """Only a full date and time that says UTC. A guess at the time zone,
+        or a bare date, would move the line for real people, so anything else
+        stops startup."""
+        if value is None or isinstance(value, datetime) and value.utcoffset() is not None and not value.utcoffset():
+            return value
+        text = value.strip() if isinstance(value, str) else None
+        if text == "":
+            return None
+        if text is None or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|\+00:00)", text, re.ASCII):
+            raise ValueError("FOUNDER_CUTOFF_UTC must look like 2027-02-01T15:00:00Z (UTC)")
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
 
     @model_validator(mode="after")
     def _retired_prices_are_readable(self) -> "Settings":
@@ -106,6 +127,7 @@ class Settings(BaseSettings):
                 name
                 for name, ok in (
                     ("STRIPE_FOUNDER_COUPON_ID", bool(self.stripe_founder_coupon_id)),
+                    ("FOUNDER_CUTOFF_UTC", self.founder_cutoff_utc is not None),
                     ("BETA_AUTO_PREMIUM=false", not self.beta_auto_premium or not self.pro_on_sale),
                     ("a live Stripe key when APP_ENV=production", self.stripe_live_key or not self.is_production),
                 )
@@ -208,6 +230,14 @@ class Settings(BaseSettings):
             self.stripe_pro_monthly_price_id or self.stripe_pro_annual_price_id
             or self.stripe_bundle_monthly_price_id or self.stripe_bundle_annual_price_id
         )
+
+    def sales_open_at(self, now: datetime) -> bool:
+        """Whether checkout may sell. With a live key, only from the founder
+        cutoff on, so paid plans cannot go on sale without that moment being
+        chosen, nor before it. TEST mode is always open."""
+        if not self.stripe_live_key:
+            return True
+        return self.founder_cutoff_utc is not None and now >= self.founder_cutoff_utc
 
     @property
     def stripe_live_key(self) -> bool:

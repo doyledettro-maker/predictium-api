@@ -7,7 +7,7 @@ Doyle's rulings:
 - **Tennis** is a separate, higher tier, priced by Doyle (2026-11-13).
 - A **Pro + Tennis bundle**, monthly or annual (2026-11-13).
 - **No day pass and no season pass** (2026-11-13).
-- **Founders get 50% off for as long as they stay subscribed.** Sign-ups count through 11:59 PM CT on Thursday, December 31, 2026 (2026-12-09).
+- **Founders get 50% off for as long as they stay subscribed.** **Everyone who signs up before paid plans go on sale is a founder** (2027-01-01). This replaces the fixed close of December 31, 2026 (2026-12-09).
 - **A founder who cancels loses founder pricing** (2026-11-27). This replaces the ruling of 2026-11-14 that founders keep it after cancelling.
 - **Tennis opens first** (2026-12-25). Pro and the bundle go on sale later.
 - **People keep access while Stripe retries a failed card** (2026-12-25).
@@ -19,6 +19,8 @@ Doyle's rulings:
 The approved terms text, which the code must match:
 
 > Accounts created on or before December 31, 2026 get 50% off any paid plan for as long as that subscription stays active. Founder pricing ends if the subscription is cancelled or lapses, and does not return if you subscribe again later. Founder pricing carries over if you switch plans or between monthly and yearly billing, as long as the subscription does not lapse.
+
+**The first sentence is out of date since 2027-01-01** and needs new wording before paid plans go on sale. Draft, for Doyle: "Accounts created before our paid plans go on sale get 50% off any paid plan for as long as that subscription stays active." Once the moment is chosen, add its date and time.
 
 Everything here runs in Stripe **TEST** mode until Doyle's word. Merging this repo's `main` builds and pushes the production image (`buildspec.yml`), so the PR waits for that word.
 
@@ -278,6 +280,7 @@ With Managed Payments, Stripe answers the dispute for us. Access stays ours, by 
 | `ALERT user` | the end of founder pricing needs a decision |
 | `ALERT Stripe has no`, `ALERT Stripe mode mix-up` | probably the wrong key or mode |
 | `ALERT founder checkout refused` | the founder coupon is not configured |
+| `ALERT checkout refused` | live mode without `FOUNDER_CUTOFF_UTC`: nothing can be sold |
 | `ALERT unmatched Stripe webhook` | an event for nobody we know |
 | `ALERT account deletion` | see "Finishing a refused deletion" |
 
@@ -307,9 +310,27 @@ A retired price still opens its plan and is never sold. **Forget step 2 and ever
 
 A founder's account was created before the cutoff, and no paid subscription of theirs has ended.
 
-**The cutoff is fixed in the code:** `2027-01-01T06:00:00Z`, which is midnight Central after 11:59 PM CT on December 31, 2026. Strictly before counts. It is the same instant as the site's `lib/founder-offer.ts`. It is not a setting and is not tied to a launch date. `FOUNDER_CUTOFF_UTC` no longer exists.
+**The cutoff is the moment paid plans go on sale:** one setting, `FOUNDER_CUTOFF_UTC`, a full UTC time such as `2027-02-01T15:00:00Z`.
+
+| `FOUNDER_CUTOFF_UTC` | who is a founder | checkout with a live key |
+|---|---|---|
+| unset or empty | every account that exists; Cognito is not asked | refused: 503, "This plan is not on sale yet", and `ALERT checkout refused` |
+| set, still ahead | every account created so far (and until then) | refused: 503, the same sentence |
+| set, reached | accounts created strictly before it | open |
+| anything else (no `Z`, another time zone, a date alone, a typo) | | the API does not start |
+
+- In TEST mode checkout works with or without it.
+- In every row, an ended paid subscription means no founder pricing.
+- **Choose a moment a little after the deploy will have finished,** so every server has it when it arrives. Checkout then opens by itself.
+- **Never move it earlier, and never set one already past,** once people may have signed up after it: the site has told them they are founders.
+- Before deploying this, check that production has no leftover `FOUNDER_CUTOFF_UTC`. The build before this one ignored it.
+
+**Nothing in the database has to be changed.** The API stores when the account was created, never whether someone is a founder, and works the answer out on every request. Someone told "no" for signing up on or after January 1, 2027 is a founder as soon as this build runs. No migration is needed.
+
+**The site keeps its own copy of the answer,** and that one does need fixing (see "What the site must mirror").
 
 **When the account was created** comes from Cognito (`UserCreateDate`), not from `users.created_at`. That column is only the first signed-in request that worked, which can be weeks later: every Google sign-in was refused from December 11 to 18, 2026.
+- This matters only once the cutoff is set.
 - If `users.created_at` is itself before the cutoff, the account existed by then, so no lookup is needed.
 - Otherwise the API asks Cognito once (`ListUsers`, filtered on the exact sub) and stores the answer.
 - **If Cognito cannot answer,** checkout answers 503 and opens nothing. It never charges full price or gives half price on a guess. Reads answer `founder: null`.
@@ -340,14 +361,30 @@ A founder's account was created before the cutoff, and no paid subscription of t
     ```
   - **It ended and should not have:** set it back to `NULL`. That only lasts if Stripe's record agrees, because checkout reads the ended subscriptions again and writes it back. If it comes back, or you simply want to make an exception, leave the column alone and add FOUNDER50 to their new subscription by hand in the Stripe Dashboard.
 
+### What the site must mirror
+
+1. **The price a signed-in person sees comes from this API's `founder`,** never from the site's own clock or profile. `true`: founder price. `false`: full price. `null`: say we are checking.
+2. **One constant, the same instant** (`lib/founder-offer.ts`): `FOUNDER_CUTOFF_UTC: string | null = null`, in the format above. It replaces `FOUNDER_OFFER_CLOSES_AT_MS`.
+3. **`founderEligible(createdAt, now)`:**
+   - constant `null`: `true` for any account;
+   - set, creation time known: `createdAt < cutoff`, strictly;
+   - set, creation time unknown: `true` if `now < cutoff`; otherwise undecided. Do not store "no" on a guess.
+4. **The launch guard** (`lib/launch-guards.ts::launchProblems`, run by `next.config.ts`): with `PAID_PLANS_ENABLED` true and anything in `PLANS_ON_SALE`, the build must fail while the constant is `null`, malformed or not UTC. A build cannot see the API's setting, so the two are compared by hand with `app.launch_check`. If the site opens before the API's cutoff, Subscribe answers 503.
+5. **Stored answers to correct** (the site keeps some; this API keeps none):
+   - founder profiles marked "no". The site's existing correction (`raiseFounderRows`) skips rows decided from the Cognito creation time, and those are exactly the people turned down for signing up after the old close. It must raise them too, by the new rule. It runs when an admin opens the Users page, so no separate job is needed;
+   - welcome emails still queued as "not a founder". Whether to write again to people already sent the ordinary welcome is Doyle's call.
+6. **Wording:** pages and Terms that say founder sign-ups closed on December 31, 2026 are wrong now.
+
 ## Launch gate
 
-- **`PAID_LAUNCH=true`** makes startup refuse to run unless `STRIPE_FOUNDER_COUPON_ID` is set, and `BETA_AUTO_PREMIUM=false` once any Pro or bundle plan has a price. Without the coupon every founder's checkout is refused, and without the second new users would get for free what others pay for. With `APP_ENV=production` it also needs a live Stripe key.
+- **`PAID_LAUNCH=true`** makes startup refuse to run unless `STRIPE_FOUNDER_COUPON_ID` and `FOUNDER_CUTOFF_UTC` are set, and `BETA_AUTO_PREMIUM=false` once any Pro or bundle plan has a price. Without the coupon every founder's checkout is refused, and without the second new users would get for free what others pay for. With `APP_ENV=production` it also needs a live Stripe key.
+- **Checkout has a guard of its own,** because price ids and a live key are enough to sell, whatever `PAID_LAUNCH` says: with a live key it sells nothing until `FOUNDER_CUTOFF_UTC` is set and reached (`Settings.sales_open_at`).
 - **`python -m app.launch_check`** prints PASS/FAIL lines, ids only, and exits non-zero on any failure. It checks:
   - at least one plan is on sale, and each of Tennis, Pro and the bundle has both its monthly and annual price or neither. A plan with no price id is listed as NOT ON SALE, which is not a failure;
   - every configured price exists, is active and is in the key's mode, and once Managed Payments is on, has `tax_behavior` `exclusive`;
   - FOUNDER50 is 50% off with duration forever, has no redemption limit, end date or product limit, and has **no active customer-facing promotion code**;
   - every retired price is archived;
+  - `FOUNDER_CUTOFF_UTC` is set. It prints the moment, to compare with the site's;
   - the Cognito account lookup works, tried on one account it does not name. **Run it with the API's own AWS role** (inside the deployed container), or this line says nothing about production;
   - the two settings above.
 
@@ -370,7 +407,10 @@ A plan is on sale when its price id is set, and only then. For the Tennis launch
 1. Set `STRIPE_TENNIS_MONTHLY_PRICE_ID` and `STRIPE_TENNIS_ANNUAL_PRICE_ID`. **Leave the four Pro and bundle ids empty, with no TEST ids in them either:** those plans answer 503, "This plan is not on sale yet".
 2. **Offer only the two Tennis prices in the Customer Portal.** The portal switches plans inside Stripe, so our settings do not limit it. A switch to a price we have not configured is refused by the webhook with a 500, and that person's access goes stale.
 3. **Leave `BETA_AUTO_PREMIUM=true`.** Every other sport is still free. `PAID_LAUNCH=true` accepts this.
-4. Run `app.launch_check`.
+4. Set `FOUNDER_CUTOFF_UTC` to the moment Tennis goes on sale, and the site's cutoff to the same instant.
+5. Run `app.launch_check`.
+
+**Putting Pro on sale later does not move the cutoff.** It marks the first paid plan.
 
 To put Pro on sale later: set its price ids, add them to the portal, and set `BETA_AUTO_PREMIUM=false`, all in one deployment. Startup refuses to run with Pro on sale and the beta grant still on.
 
@@ -407,6 +447,7 @@ The Stripe account belongs to Predictium LLC (Doyle, 2026-11-13). Its live mode 
 **API environment variables:**
 - the `STRIPE_*_PRICE_ID` values above;
 - `STRIPE_FOUNDER_COUPON_ID=FOUNDER50`;
+- `FOUNDER_CUTOFF_UTC`, only when the launch moment is chosen;
 - `FRONTEND_URL`;
 - `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET`, in the same mode as the prices.
 

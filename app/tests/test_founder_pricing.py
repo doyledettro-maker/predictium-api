@@ -1,8 +1,8 @@
 """Who gets founder pricing, when it ends, and what happens when we cannot tell.
 
-The rule (Doyle, 2026-11-27, and the approved terms): accounts created on or
-before December 31, 2026 get 50% off any paid plan for as long as that
-subscription stays active. It ends if the subscription is cancelled or lapses,
+The rule (Doyle, 2026-11-27 and 2027-01-01): accounts created before paid
+plans go on sale (FOUNDER_CUTOFF_UTC; everyone while it is unset) get 50% off
+any paid plan for as long as that subscription stays active. It ends if the subscription is cancelled or lapses,
 and does not come back. It carries over plan switches.
 
 Everything goes through the real routes and webhook handler. Stripe and
@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from test_billing import (  # noqa: F401  (settings and world are fixtures)
-    DAY, LATE, SUB, T0, FakePool, World, checkout_params, post_event, settings, stripe_sub, world,
+    CUTOFF, DAY, LATE, SUB, T0, FakePool, World, checkout_params, post_event, settings, stripe_sub, world,
 )
 
 from app.db.database import Base, get_db
@@ -288,8 +288,9 @@ def january(monkeypatch, settings, signed_up):  # noqa: F811
 
 @pytest.mark.parametrize("signed_up,expected", [
     (datetime(2026, 12, 14, 15, tzinfo=timezone.utc), True),
-    (datetime(2027, 1, 1, 5, 59, 59, 999999, tzinfo=timezone.utc), True),
-    (datetime(2027, 1, 1, 6, 0, tzinfo=timezone.utc), False),
+    (datetime(2027, 1, 2, tzinfo=timezone.utc), True),  # after the old, fixed close
+    (CUTOFF - timedelta(microseconds=1), True),
+    (CUTOFF, False),
     (datetime(2027, 1, 9, tzinfo=timezone.utc), False),
 ])
 def test_signup_time_comes_from_the_account_and_is_kept(monkeypatch, settings, signed_up, expected):  # noqa: F811
@@ -303,6 +304,45 @@ def test_signup_time_comes_from_the_account_and_is_kept(monkeypatch, settings, s
 def test_a_user_we_saw_before_the_close_needs_no_lookup(world):
     assert founder(world) is True and buy(world)["discounts"] == FOUNDER
     assert world.pool.requests == []
+
+
+def test_while_unset_everyone_is_a_founder_and_nobody_is_looked_up(monkeypatch, settings):  # noqa: F811
+    monkeypatch.setattr(settings, "founder_cutoff_utc", None)
+    w = january(monkeypatch, settings, LATE)
+    w.pool.error = THROTTLED  # not even a failing Cognito matters yet
+    assert founder(w) is True and buy(w)["discounts"] == FOUNDER
+    assert w.pool.requests == [] and w.user_row().signed_up_at is None
+
+
+def test_while_unset_an_ended_paid_subscription_still_ends_it(world, settings, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(settings, "founder_cutoff_utc", None)
+    subscribed(world, monkeypatch)
+    deliver(world, monkeypatch, changed("deleted"), stripe_sub(status="canceled"))
+    assert founder(world) is False and "discounts" not in buy(world)
+
+
+def test_someone_turned_down_by_the_old_cutoff_is_a_founder_with_no_migration(monkeypatch, settings):  # noqa: F811
+    # Signed up January 2, looked up and answered "no" under the fixed close:
+    # only the creation time was stored, never the answer.
+    signed_up = datetime(2027, 1, 2, 9, tzinfo=timezone.utc)
+    monkeypatch.setattr(settings, "founder_cutoff_utc", datetime(2027, 1, 1, 6, tzinfo=timezone.utc))
+    w = january(monkeypatch, settings, signed_up)
+    assert founder(w) is False and utc(w.user_row().signed_up_at) == signed_up
+    for cutoff in (None, CUTOFF):
+        monkeypatch.setattr(settings, "founder_cutoff_utc", cutoff)
+        assert founder(w) is True and buy(w)["discounts"] == FOUNDER
+    assert len(w.pool.requests) == 1
+
+
+def test_setting_the_cutoff_makes_an_unknown_creation_time_matter_again(monkeypatch, settings):  # noqa: F811
+    w = january(monkeypatch, settings, LATE)
+    w.pool.error = THROTTLED
+    monkeypatch.setattr(settings, "founder_cutoff_utc", None)
+    assert founder(w) is True
+    monkeypatch.setattr(settings, "founder_cutoff_utc", CUTOFF)
+    assert founder(w) is None  # cannot be told, so neither price
+    r = w.client.post("/billing/create-checkout-session", json={"plan": "pro_monthly"})
+    assert r.status_code == 503 and w.calls == []
 
 
 THROTTLED = ClientError({"Error": {"Code": "TooManyRequestsException"}}, "ListUsers")
@@ -561,6 +601,13 @@ def test_launch_check_reads_real_stripe_objects(settings, monkeypatch):  # noqa:
     monkeypatch.setattr(settings, "beta_auto_premium", True)
     assert any("BETA_AUTO_PREMIUM" in line for ok, line in launch_check.checks() if not ok)
     monkeypatch.setattr(settings, "beta_auto_premium", False)
+    with monkeypatch.context() as m:
+        m.setattr(settings, "founder_cutoff_utc", None)
+        assert ["FOUNDER_CUTOFF_UTC is not set" in line for ok, line in launch_check.checks() if not ok] == [True]
+        for at, said_as in ((datetime(2099, 1, 1, tzinfo=timezone.utc), "a live checkout opens"),
+                            (datetime(2020, 1, 1, tzinfo=timezone.utc), "sign-ups closed at")):
+            m.setattr(settings, "founder_cutoff_utc", at)
+            assert [ok for ok, line in launch_check.checks() if said_as in line] == [True]
     coupon["redeem_by"] = 1798783200  # founders who buy later would be refused
     assert [line for ok, line in launch_check.checks() if not ok] == [
         "FOUNDER50: percent_off=50.0 duration=forever valid=True limits=redeem_by (want none)"]

@@ -775,7 +775,8 @@ def test_an_event_from_the_other_mode_is_not_applied(world, monkeypatch, caplog)
 def test_paid_launch_in_production_needs_a_live_key(key, live):
     def load():
         return Settings(paid_launch=True, app_env="production", stripe_secret_key=key,
-                        stripe_founder_coupon_id="FOUNDER50", beta_auto_premium=False)
+                        stripe_founder_coupon_id="FOUNDER50", beta_auto_premium=False,
+                        founder_cutoff_utc=NOW)
     if live:
         assert load().stripe_live_key is True
     else:

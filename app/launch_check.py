@@ -8,10 +8,11 @@ failure, so it can gate a deploy script.
 """
 
 import sys
+from datetime import datetime, timezone
 
 import stripe
 
-from app.billing_catalog import FOUNDER_CUTOFF, PLANS, price_id_for, retired_prices
+from app.billing_catalog import PLANS, price_id_for, retired_prices
 from app.config import get_settings
 from app.services import cognito_accounts
 from app.services.stripe_fields import field
@@ -92,7 +93,15 @@ def checks():
         n = len(field(codes, "data", []))
         yield n == 0, f"{coupon_id}: {n} active customer-facing promotion code(s) (must be 0)"
 
-    yield True, f"Founder sign-ups close {FOUNDER_CUTOFF.isoformat()} (fixed in app/billing_catalog.py)"
+    cutoff = s.founder_cutoff_utc
+    if cutoff is None:
+        yield False, "FOUNDER_CUTOFF_UTC is not set: everyone is a founder and a live checkout is refused"
+    else:
+        ahead = cutoff > datetime.now(timezone.utc)
+        yield True, (
+            f"Founder sign-ups {'close, and a live checkout opens,' if ahead else 'closed'} at {cutoff.isoformat()}. "
+            "Check by hand that the site's cutoff is the same"
+        )
     yield True, f"STRIPE_MANAGED_PAYMENTS={s.stripe_managed_payments}"
     yield not s.beta_auto_premium or not s.pro_on_sale, (
         f"BETA_AUTO_PREMIUM={s.beta_auto_premium} (must be False once Pro is on sale; Pro on sale: {s.pro_on_sale})"

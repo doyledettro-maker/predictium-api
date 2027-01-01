@@ -370,7 +370,8 @@ async def create_checkout_session(
         HTTPException(409): the user already holds a paid subscription
             (plan changes go through the customer portal, so nobody is
             billed twice).
-        HTTPException(503): the plan's price is not configured, or Stripe or
+        HTTPException(503): the plan's price is not configured, sales have not
+            opened (live mode, FOUNDER_CUTOFF_UTC), or Stripe or
             Cognito is not answering. Safe to retry; nothing was charged.
     """
     if request.plan not in PLANS:
@@ -380,6 +381,13 @@ async def create_checkout_session(
         )
     price_id = price_id_for(request.plan, settings)
     if not price_id:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="This plan is not on sale yet",
+        )
+    if not settings.sales_open_at(datetime.now(timezone.utc)):
+        if settings.founder_cutoff_utc is None:
+            logger.error("ALERT checkout refused: FOUNDER_CUTOFF_UTC is not set, so nothing can be sold in live mode")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="This plan is not on sale yet",

@@ -132,24 +132,20 @@ def plan_for_price(price_id: Optional[str], settings: Settings) -> Optional[str]
     return legacy.get(price_id)
 
 
-# Founder sign-ups close at 11:59 PM Central on Thursday, December 31, 2026:
-# the first instant that no longer counts is midnight CST, 06:00 UTC on
-# January 1, 2027. Fixed by Doyle and the same instant the website uses
-# (Predictium_Front_End lib/founder-offer.ts). It is deliberately not a
-# setting: nothing an environment leaves out may turn everyone into a founder.
-FOUNDER_CUTOFF = datetime(2027, 1, 1, 6, 0, 0, tzinfo=timezone.utc)
-
-
 def founder_decision(
     *,
+    cutoff: Optional[datetime],
     user_created_at: Optional[datetime],
     signed_up_at: Optional[datetime],
     paid_subscription_ended_at: Optional[datetime],
 ) -> Optional[bool]:
     """Whether founder pricing applies, or None when it cannot be told yet.
 
-    Two facts decide it. The account was created before FOUNDER_CUTOFF, and
-    no paid subscription of theirs has ended (Doyle, 2026-11-27: founder
+    Everyone who signs up before paid plans go on sale is a founder (Doyle,
+    2027-01-01). `cutoff` is that moment (Settings.founder_cutoff_utc). While
+    it is None nothing is on sale, so every account that exists counts. Once
+    it is set, the account must have been created before it. Either way, no
+    paid subscription of theirs has ended (Doyle, 2026-11-27: founder
     pricing "ends if the subscription is cancelled or lapses, and does not
     return if you subscribe again later").
 
@@ -159,7 +155,9 @@ def founder_decision(
     """
     if paid_subscription_ended_at is not None:
         return False
-    if any(t is not None and _utc(t) < FOUNDER_CUTOFF for t in (signed_up_at, user_created_at)):
+    if cutoff is None:
+        return True
+    if any(t is not None and _utc(t) < _utc(cutoff) for t in (signed_up_at, user_created_at)):
         return True
     return False if signed_up_at is not None else None
 

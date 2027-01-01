@@ -50,6 +50,7 @@ def settings(monkeypatch):
     for k, v in PRICES.items():
         monkeypatch.setattr(s, k, v)
     monkeypatch.setattr(s, "stripe_founder_coupon_id", "FOUNDER50")
+    monkeypatch.setattr(s, "founder_cutoff_utc", CUTOFF)
     monkeypatch.setattr(s, "stripe_managed_payments", False)
     monkeypatch.setattr(s, "beta_auto_premium", True)
     monkeypatch.setattr(s, "frontend_url", "https://www.predictium.ai")
@@ -92,31 +93,57 @@ def test_price_mapping_round_trips_and_empty_never_matches(settings):
     assert catalog.plan_for_price("price_unknown", settings) is None
 
 
-CUTOFF = datetime(2027, 1, 1, 6, 0, tzinfo=timezone.utc)
+CUTOFF = datetime(2027, 1, 5, 15, 30, tzinfo=timezone.utc)  # an example, not a launch date
 
 
-def decide(created=None, signed_up=None, ended=None):
+def decide(created=None, signed_up=None, ended=None, cutoff=CUTOFF):
     return catalog.founder_decision(
-        user_created_at=created, signed_up_at=signed_up, paid_subscription_ended_at=ended)
+        cutoff=cutoff, user_created_at=created, signed_up_at=signed_up, paid_subscription_ended_at=ended)
 
 
-def test_the_cutoff_is_1159pm_central_on_december_31():
-    from zoneinfo import ZoneInfo
-
-    assert catalog.FOUNDER_CUTOFF == CUTOFF
-    # The website's own constant: Date.UTC(2027, 0, 1, 6, 0, 0).
-    assert int(catalog.FOUNDER_CUTOFF.timestamp() * 1000) == 1798783200000
-    last = (catalog.FOUNDER_CUTOFF - timedelta(minutes=1)).astimezone(ZoneInfo("America/Chicago"))
-    assert last.strftime("%A %Y-%m-%d %H:%M") == "Thursday 2026-12-31 23:59"
-
-
-def test_the_cutoff_is_not_a_setting(monkeypatch):
+def cutoff_from(monkeypatch, value):
     from app.config import Settings
 
-    assert not [f for f in Settings.model_fields if "cutoff" in f or "founder" in f and "coupon" not in f]
-    monkeypatch.setenv("FOUNDER_CUTOFF_UTC", "2030-01-01T00:00:00Z")
-    Settings()  # a leftover variable is ignored, not honoured
-    assert decide(signed_up=datetime(2028, 1, 1, tzinfo=timezone.utc)) is False
+    monkeypatch.setenv("FOUNDER_CUTOFF_UTC", value)
+    return Settings().founder_cutoff_utc
+
+
+def test_the_cutoff_is_one_setting_and_starts_unset(monkeypatch):
+    from app.config import Settings
+
+    monkeypatch.delenv("FOUNDER_CUTOFF_UTC", raising=False)
+    assert Settings().founder_cutoff_utc is None
+    for empty in ("", "  "):
+        assert cutoff_from(monkeypatch, empty) is None
+    for text in ("2027-01-05T15:30:00Z", "2027-01-05T15:30:00+00:00", " 2027-01-05T15:30:00Z "):
+        assert cutoff_from(monkeypatch, text) == CUTOFF
+
+
+@pytest.mark.parametrize("bad", [
+    "2027-01-05", "2027-01-05T15:30:00", "2027-01-05 15:30:00Z", "2027-01-05T15:30Z",
+    "2027-01-05T15:30:00-06:00", "2027-01-05T15:30:00 CT", "2027-02-30T00:00:00Z", "2027-01-05T25:00:00Z",
+    "1799163000", "0", "01/05/2027", "soon", "none", "null", "false",
+])
+def test_a_malformed_cutoff_stops_startup(monkeypatch, bad):
+    with pytest.raises(ValueError):
+        cutoff_from(monkeypatch, bad)
+
+
+def test_a_cutoff_without_utc_is_refused_in_code_too():
+    from app.config import Settings
+
+    for bad in (datetime(2027, 1, 5), datetime(2027, 1, 5, tzinfo=timezone(timedelta(hours=-6))), 1799163000):
+        with pytest.raises(ValueError):
+            Settings(founder_cutoff_utc=bad)
+    assert Settings(founder_cutoff_utc=CUTOFF).founder_cutoff_utc == CUTOFF
+
+
+def test_while_the_cutoff_is_unset_every_account_is_a_founder():
+    later = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    assert decide(created=later, cutoff=None) is True
+    assert decide(created=later, signed_up=later, cutoff=None) is True
+    # Except one whose paid subscription has ended.
+    assert decide(created=later, ended=later, cutoff=None) is False
 
 
 def test_founder_rule():
@@ -575,7 +602,8 @@ def test_a_tennis_only_launch(world, settings, monkeypatch):
         assert world.client.post("/billing/create-checkout-session", json={"plan": plan}).status_code == 200
 
     launch = dict(paid_launch=True, app_env="production", stripe_secret_key="sk_live_x",
-                  stripe_founder_coupon_id="FOUNDER50", stripe_tennis_monthly_price_id="price_t")
+                  stripe_founder_coupon_id="FOUNDER50", founder_cutoff_utc=CUTOFF,
+                  stripe_tennis_monthly_price_id="price_t")
     # Everything but tennis is still free, so new users still get the beta grant...
     assert Settings(**launch).beta_auto_premium is True
     # ...until any plan that opens Pro has a price.
@@ -985,10 +1013,38 @@ def test_paid_launch_refuses_a_fail_open_configuration():
     from app.config import Settings
     with pytest.raises(Exception) as e:
         Settings(paid_launch=True, stripe_pro_monthly_price_id="price_x")
-    for name in ("STRIPE_FOUNDER_COUPON_ID", "BETA_AUTO_PREMIUM=false"):
+    for name in ("STRIPE_FOUNDER_COUPON_ID", "FOUNDER_CUTOFF_UTC", "BETA_AUTO_PREMIUM=false"):
         assert name in str(e.value)
-    ok = Settings(paid_launch=True, stripe_founder_coupon_id="FOUNDER50", beta_auto_premium=False)
+    ok = Settings(paid_launch=True, stripe_founder_coupon_id="FOUNDER50", beta_auto_premium=False,
+                  founder_cutoff_utc=CUTOFF)
     assert ok.paid_launch is True
+
+
+@pytest.mark.parametrize("key", ["sk_live_x", "rk_live_x"])
+def test_nothing_is_sold_live_until_the_cutoff_is_set_and_reached(world, settings, monkeypatch, caplog, key):
+    """Whatever PAID_LAUNCH says: the price ids and a live key are enough to sell."""
+    def buy():
+        return world.client.post("/billing/create-checkout-session", json={"plan": "tennis_monthly"})
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(settings, "stripe_secret_key", key)
+    monkeypatch.setattr(settings, "founder_cutoff_utc", None)
+    r = buy()
+    assert r.status_code == 503 and r.json()["detail"] == "This plan is not on sale yet"
+    assert "ALERT checkout refused: FOUNDER_CUTOFF_UTC is not set" in caplog.text
+    caplog.clear()
+    monkeypatch.setattr(settings, "founder_cutoff_utc", now + timedelta(hours=1))
+    assert buy().status_code == 503 and "ALERT" not in caplog.text  # set up ahead of time
+    assert world.calls == [] and world.stripe.sessions == {}
+    monkeypatch.setattr(settings, "founder_cutoff_utc", now - timedelta(seconds=1))
+    assert buy().status_code == 200
+    assert settings.sales_open_at(settings.founder_cutoff_utc) is True  # from that instant on
+    assert settings.sales_open_at(settings.founder_cutoff_utc - timedelta(microseconds=1)) is False
+
+
+def test_test_mode_sells_without_a_cutoff(world, settings, monkeypatch):
+    monkeypatch.setattr(settings, "founder_cutoff_utc", None)
+    assert world.client.post("/billing/create-checkout-session", json={"plan": "pro_monthly"}).status_code == 200
+    assert checkout_params(world)["discounts"] == [{"coupon": "FOUNDER50"}]
 
 
 def test_past_due_access_is_a_deliberate_setting(settings, monkeypatch):
