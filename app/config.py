@@ -85,7 +85,8 @@ class Settings(BaseSettings):
     past_due_access_days: int = 21
     # True from paid launch. Startup then refuses a configuration that would
     # be wrong for paying users: no founder coupon (founders cannot check out)
-    # or the beta auto-grant once Pro is on sale.
+    # or the beta auto-grant once Pro is on sale. With a key for real money,
+    # checkout sells nothing until this is True.
     paid_launch: bool = False
 
     @model_validator(mode="after")
@@ -107,7 +108,7 @@ class Settings(BaseSettings):
                 for name, ok in (
                     ("STRIPE_FOUNDER_COUPON_ID", bool(self.stripe_founder_coupon_id)),
                     ("BETA_AUTO_PREMIUM=false", not self.beta_auto_premium or not self.pro_on_sale),
-                    ("a live Stripe key when APP_ENV=production", self.stripe_live_key or not self.is_production),
+                    ("a live Stripe key when APP_ENV=production", self.stripe_key_is_known_live or not self.is_production),
                 )
                 if not ok
             ]
@@ -211,8 +212,25 @@ class Settings(BaseSettings):
 
     @property
     def stripe_live_key(self) -> bool:
-        """Whether the Stripe key works on real money (sk_live_ or rk_live_)."""
-        return "_live_" in self.stripe_secret_key[:8]
+        """Whether to treat the Stripe key as one for real money.
+
+        Everything that is not plainly a TEST key is: a stray space or quote
+        mark, capitals, an organization key. Mistaking a TEST key for a live
+        one sells nothing; the other way round charges people by accident and
+        refuses the events that say they paid.
+        """
+        return not self.stripe_secret_key.startswith(("sk_test_", "rk_test_"))
+
+    @property
+    def stripe_key_is_known_live(self) -> bool:
+        """A live key exactly as Stripe writes it: what paid launch needs."""
+        return self.stripe_secret_key.startswith(("sk_live_", "rk_live_"))
+
+    @property
+    def sales_open(self) -> bool:
+        """Whether checkout may sell. Price ids and a live key are not enough:
+        real money also needs PAID_LAUNCH. A TEST key always may."""
+        return self.paid_launch or not self.stripe_live_key
 
     @property
     def is_production(self) -> bool:

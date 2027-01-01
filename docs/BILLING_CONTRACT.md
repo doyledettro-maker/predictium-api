@@ -278,6 +278,7 @@ With Managed Payments, Stripe answers the dispute for us. Access stays ours, by 
 | `ALERT user` | the end of founder pricing needs a decision |
 | `ALERT Stripe has no`, `ALERT Stripe mode mix-up` | probably the wrong key or mode |
 | `ALERT founder checkout refused` | the founder coupon is not configured |
+| `ALERT checkout refused` | a live key and a price id, but `PAID_LAUNCH` is off: nothing was sold |
 | `ALERT unmatched Stripe webhook` | an event for nobody we know |
 | `ALERT account deletion` | see "Finishing a refused deletion" |
 
@@ -342,7 +343,13 @@ A founder's account was created before the cutoff, and no paid subscription of t
 
 ## Launch gate
 
-- **`PAID_LAUNCH=true`** makes startup refuse to run unless `STRIPE_FOUNDER_COUPON_ID` is set, and `BETA_AUTO_PREMIUM=false` once any Pro or bundle plan has a price. Without the coupon every founder's checkout is refused, and without the second new users would get for free what others pay for. With `APP_ENV=production` it also needs a live Stripe key.
+- **`PAID_LAUNCH=true`** makes startup refuse to run unless `STRIPE_FOUNDER_COUPON_ID` is set, and `BETA_AUTO_PREMIUM=false` once any Pro or bundle plan has a price. Without the coupon every founder's checkout is refused, and without the second new users would get for free what others pay for. With `APP_ENV=production` it also needs a live Stripe key, written exactly as Stripe gives it (`sk_live_` or `rk_live_`).
+- **Nothing is sold for real money until `PAID_LAUNCH=true`.** Price ids and a live key are not enough: checkout answers 503, "This plan is not on sale yet", and logs `ALERT checkout refused`. A TEST key can always check out.
+- **Only a key that starts with `sk_test_` or `rk_test_` counts as TEST.** Everything else is treated as live: a leading space, a quote mark, capitals, an organization key. Such a key never sells by accident, and a live event is never refused as coming from the other mode. `app.launch_check` fails on a key that is neither plainly TEST nor plainly live.
+- **Closing sales again:** set `PAID_LAUNCH=false` and restart. New checkouts stop, and people who already pay keep their access, renewals, webhooks and portal. Three things in Stripe are not covered by it:
+  - **The Customer Portal.** It cannot start a first subscription, and it cannot bring back one that has ended. People with a live one can still switch to any price the portal offers (a bigger plan is charged at once), undo a scheduled cancellation, and pay an open invoice. To stop switches, turn off plan changes in the portal's settings.
+  - **A checkout page opened before sales closed** can still be paid for up to 24 hours. Expire it in the Dashboard if that matters. Whoever pays gets what they bought.
+  - **Anything made by hand in the Dashboard,** such as a subscription or a payment link.
 - **`python -m app.launch_check`** prints PASS/FAIL lines, ids only, and exits non-zero on any failure. It checks:
   - at least one plan is on sale, and each of Tennis, Pro and the bundle has both its monthly and annual price or neither. A plan with no price id is listed as NOT ON SALE, which is not a failure;
   - every configured price exists, is active and is in the key's mode, and once Managed Payments is on, has `tax_behavior` `exclusive`;
@@ -352,6 +359,7 @@ A founder's account was created before the cutoff, and no paid subscription of t
   - the two settings above.
 
   Run it at P12 and again at launch.
+- **One route can start a sale:** `POST /billing/create-checkout-session`. A test fails if the code gains another Stripe call that can charge somebody.
 - **Never put a Pro or bundle price id in production early, not even a TEST one.** A price id is what "on sale" means: the NBA game detail and `/predictions/latest` close for everyone without Pro at that moment, and startup then refuses the beta grant under `PAID_LAUNCH`.
 - **Before deploying, run these read-only production counts.** Deploying changes two things:
   - coupon trials past `trial_ends_at` lose premium;
