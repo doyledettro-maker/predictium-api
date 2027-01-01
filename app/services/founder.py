@@ -16,6 +16,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.billing_catalog import founder_decision
+from app.config import get_settings
 from app.models.user import User
 from app.services import cognito_accounts
 from app.services.cognito_accounts import AccountNotFound, AccountsUnavailable
@@ -52,7 +53,11 @@ async def _resolve(db: AsyncSession, user_id: uuid.UUID, reading: bool = False) 
             ).where(User.id == user_id)
         )
     ).one()
-    facts = dict(user_created_at=row.created_at, paid_subscription_ended_at=row.paid_subscription_ended_at)
+    facts = dict(
+        user_created_at=row.created_at,
+        paid_subscription_ended_at=row.paid_subscription_ended_at,
+        excepted=(row.cognito_id or "").lower() in get_settings().founder_exceptions,
+    )
     known = founder_decision(signed_up_at=row.signed_up_at, **facts)
     if known is not None:
         return known

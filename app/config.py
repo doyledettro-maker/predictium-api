@@ -3,16 +3,20 @@ Application configuration using Pydantic Settings.
 All settings are loaded from environment variables.
 """
 
+import re
 from functools import lru_cache
-from typing import List
+from typing import FrozenSet, List, Tuple
 from urllib.parse import quote, urlsplit, urlunsplit
 
-from pydantic import model_validator
+from pydantic import SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 # Hosts that only the machine itself can serve a browser page from.
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1"})
+
+# A Cognito sub, the id of one account.
+_SUB = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 class Settings(BaseSettings):
@@ -22,6 +26,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         case_sensitive=False,
+        hide_input_in_errors=True,  # the input holds every secret below
     )
 
     # Database
@@ -63,6 +68,10 @@ class Settings(BaseSettings):
     # charging them full price. Who is a founder is not a setting: see
     # app.billing_catalog.FOUNDER_CUTOFF.
     stripe_founder_coupon_id: str = ""
+    # Accounts Doyle honors as founders although they signed up after the
+    # close: their Cognito subs, separated by commas. Keep it in the secret
+    # store. Empty means nobody. An entry that is not a sub is ignored.
+    founder_exception_subs: SecretStr = SecretStr("")
     # Stripe Managed Payments (Stripe as merchant of record) on new Checkout
     # Sessions. Chosen, waiting for Stripe's approval: off means the session is built exactly as if this
     # did not exist. Read docs/BILLING_CONTRACT.md before turning it on.
@@ -200,6 +209,22 @@ class Settings(BaseSettings):
             f"{why} (APP_ENV={self.app_env}); CORS allows only {self.cors_origins}, so browser "
             "calls from the site will fail. Set ALLOWED_ORIGINS=https://www.predictium.ai,https://predictium.ai."
         )
+
+    def _founder_exception_entries(self) -> Tuple[FrozenSet[str], int]:
+        """The subs listed, and how many entries are not one."""
+        entries = [e for e in re.split(r"[\s,]+", self.founder_exception_subs.get_secret_value().lower()) if e]
+        subs = [e for e in entries if _SUB.fullmatch(e)]
+        return frozenset(subs), len(entries) - len(subs)
+
+    @property
+    def founder_exceptions(self) -> FrozenSet[str]:
+        """Accounts that are founders whatever day they signed up."""
+        return self._founder_exception_entries()[0]
+
+    @property
+    def founder_exceptions_malformed(self) -> int:
+        """Entries that were ignored. Say how many, never what they were."""
+        return self._founder_exception_entries()[1]
 
     @property
     def pro_on_sale(self) -> bool:

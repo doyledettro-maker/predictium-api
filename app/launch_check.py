@@ -93,6 +93,10 @@ def checks():
         yield n == 0, f"{coupon_id}: {n} active customer-facing promotion code(s) (must be 0)"
 
     yield True, f"Founder sign-ups close {FOUNDER_CUTOFF.isoformat()} (fixed in app/billing_catalog.py)"
+    yield s.founder_exceptions_malformed == 0, (
+        f"FOUNDER_EXCEPTION_SUBS: {len(s.founder_exceptions)} account(s) honored after the close, "
+        f"{s.founder_exceptions_malformed} malformed (want 0)"
+    )
     yield True, f"STRIPE_MANAGED_PAYMENTS={s.stripe_managed_payments}"
     yield not s.beta_auto_premium or not s.pro_on_sale, (
         f"BETA_AUTO_PREMIUM={s.beta_auto_premium} (must be False once Pro is on sale; Pro on sale: {s.pro_on_sale})"

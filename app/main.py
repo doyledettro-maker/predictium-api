@@ -79,6 +79,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     cors_warning = settings.cors_origins_warning()
     if cors_warning:
         logger.warning(cors_warning)
+    if settings.founder_exceptions_malformed:
+        logger.error(
+            f"ALERT FOUNDER_EXCEPTION_SUBS has {settings.founder_exceptions_malformed} malformed entry(s), ignored. "
+            "Whoever was meant does not get founder pricing. Correct the setting; it takes account ids, separated by commas."
+        )
 
     # Ensure the analytics table exists (idempotent; canonical DDL also lives
     # in Predictium_Front_End/database/migrations/006_page_views.sql)
