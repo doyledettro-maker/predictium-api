@@ -771,7 +771,8 @@ def test_an_event_from_the_other_mode_is_not_applied(world, monkeypatch, caplog)
     assert post_event(world, monkeypatch, {**e, "livemode": False}, stripe_sub()).status_code == 200
 
 
-@pytest.mark.parametrize("key,live", [("sk_live_x", True), ("rk_live_x", True), ("sk_test_x", False), ("", False)])
+@pytest.mark.parametrize("key,live", [("sk_live_x", True), ("rk_live_x", True), ("sk_test_x", False), ("", False),
+                                      (" sk_live_x", False), ("SK_LIVE_x", False), ("sk_org_live_x", False)])
 def test_paid_launch_in_production_needs_a_live_key(key, live):
     def load():
         return Settings(paid_launch=True, app_env="production", stripe_secret_key=key,

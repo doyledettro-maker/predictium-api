@@ -35,7 +35,10 @@ def checks():
     s = get_settings()
     stripe.api_key = s.stripe_secret_key
     mode = "live" if s.stripe_live_key else "test"
-    yield True, f"Stripe key mode: {mode}"
+    yield mode == "test" or s.stripe_key_is_known_live, (
+        f"Stripe key mode: {mode}" + ("" if mode == "test" or s.stripe_key_is_known_live else
+                                      ", but it does not start with sk_live_ or rk_live_ (a stray space or quote mark?)")
+    )
 
     on_sale = []
     for plan in PLANS:
